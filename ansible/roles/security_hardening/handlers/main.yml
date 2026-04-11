@@ -1,0 +1,9 @@
+---
+- name: Restart ssh
+  systemd:
+    name: ssh
+    state: restarted
+
+- name: Restart fail2ban
+  ansible.builtin.command: systemctl restart fail2ban.service
+  failed_when: false

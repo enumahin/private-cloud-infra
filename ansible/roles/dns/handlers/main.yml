@@ -1,0 +1,4 @@
+---
+- name: Restart dnsmasq
+  ansible.builtin.command: systemctl restart dnsmasq.service
+  changed_when: true

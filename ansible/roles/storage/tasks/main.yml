@@ -1,0 +1,65 @@
+---
+- name: Ensure Helm is installed
+  ansible.builtin.shell: |
+    set -euo pipefail
+    command -v helm >/dev/null 2>&1 || curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+  args:
+    executable: /bin/bash
+  check_mode: false
+
+- name: Validate NFS settings for storage backend
+  ansible.builtin.assert:
+    that:
+      - storage_nfs_server | length > 0
+      - storage_nfs_path | length > 0
+    fail_msg: "Set storage_nfs_server and storage_nfs_path in group_vars/storage.yml before running storage role."
+
+- name: Require Kubernetes admin kubeconfig
+  ansible.builtin.stat:
+    path: "{{ storage_kubeconfig }}"
+  register: storage_admin_conf
+
+- name: Fail if cluster kubeconfig is missing
+  ansible.builtin.fail:
+    msg: >-
+      {{ storage_kubeconfig }} not found. Run playbooks/02-k8s.yml or playbooks/08-storage.yml (do not use --tags without also running the k8s role —
+      use e.g. ansible-playbook playbooks/08-storage.yml or --tags storage, which still runs common/k8s via tag "always").
+      kubeadm init must create this file before the storage role.
+  when: not storage_admin_conf.stat.exists
+
+- name: Add NFS provisioner chart repository
+  ansible.builtin.shell: helm repo add nfs-subdir-external-provisioner "{{ storage_chart_repo }}" || helm repo update
+  args:
+    executable: /bin/bash
+  check_mode: false
+
+- name: Update Helm repositories
+  ansible.builtin.command:
+    argv:
+      - helm
+      - repo
+      - update
+  check_mode: false
+
+- name: Deploy NFS external provisioner
+  ansible.builtin.command:
+    argv:
+      - helm
+      - upgrade
+      - --install
+      - "{{ storage_release_name }}"
+      - "{{ storage_chart_ref }}"
+      - --namespace
+      - "{{ storage_namespace }}"
+      - --create-namespace
+      - --kubeconfig
+      - "{{ storage_kubeconfig }}"
+      - --set
+      - "nfs.server={{ storage_nfs_server }}"
+      - --set
+      - "nfs.path={{ storage_nfs_path }}"
+      - --set
+      - "storageClass.name={{ storage_class_name }}"
+      - --set
+      - storageClass.defaultClass=true
+  check_mode: false

@@ -1,0 +1,152 @@
+---
+# Requires kubectl + Helm from playbooks/02-k8s.yml (pkgs.k8s.io) on this host.
+- name: Locate kubectl binary
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /usr/bin/kubectl
+    - /usr/local/bin/kubectl
+  register: app_kubectl_stat
+
+- name: Set kubectl command path
+  ansible.builtin.set_fact:
+    app_kubectl_cmd: "{{ (app_kubectl_stat.results | selectattr('stat.exists', 'defined') | selectattr('stat.exists', 'equalto', true) | map(attribute='item') | first | default('')) }}"
+
+- name: Fail when kubectl is missing
+  ansible.builtin.fail:
+    msg: >-
+      kubectl not found in /usr/bin or /usr/local/bin. Run playbooks/02-k8s.yml on k8s_master first (or install kubectl).
+  when: app_kubectl_cmd | length == 0
+
+- name: Ensure Helm is installed
+  ansible.builtin.shell: |
+    set -euo pipefail
+    command -v helm >/dev/null 2>&1 || curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+  args:
+    executable: /bin/bash
+  check_mode: false
+
+# command: does not run a shell — pipes must use shell; use explicit --kubeconfig (not only KUBECONFIG).
+- name: Create apps namespace
+  ansible.builtin.shell: |
+    set -euo pipefail
+    "{{ app_kubectl_cmd }}" --kubeconfig "{{ app_kubeconfig }}" create namespace "{{ app_namespace }}" --dry-run=client -o yaml \
+      | "{{ app_kubectl_cmd }}" --kubeconfig "{{ app_kubeconfig }}" apply -f -
+  args:
+    executable: /bin/bash
+  check_mode: false
+
+- name: Add Argo CD Helm repository
+  ansible.builtin.command:
+    argv:
+      - helm
+      - repo
+      - add
+      - argo
+      - https://argoproj.github.io/argo-helm
+  register: app_helm_argo_repo
+  failed_when: app_helm_argo_repo.rc != 0 and ('already exists' not in app_helm_argo_repo.stderr | default(''))
+  when: deploy_argocd | bool
+  check_mode: false
+
+- name: Update Helm repositories
+  ansible.builtin.command:
+    argv:
+      - helm
+      - repo
+      - update
+  check_mode: false
+
+- name: Query Helm release status for Argo CD (detect stuck pending operation)
+  ansible.builtin.command:
+    argv:
+      - helm
+      - status
+      - "{{ argocd_release_name }}"
+      - -n
+      - "{{ argocd_namespace }}"
+      - -o
+      - json
+      - --kubeconfig
+      - "{{ app_kubeconfig }}"
+  register: argocd_helm_status_cmd
+  failed_when: false
+  changed_when: false
+  when: deploy_argocd | bool
+
+- name: Uninstall Argo CD Helm release stuck in pending state
+  ansible.builtin.command:
+    argv:
+      - helm
+      - uninstall
+      - "{{ argocd_release_name }}"
+      - -n
+      - "{{ argocd_namespace }}"
+      - --kubeconfig
+      - "{{ app_kubeconfig }}"
+      - --wait
+  when:
+    - deploy_argocd | bool
+    - argocd_helm_clear_pending_release | default(true) | bool
+    - argocd_helm_status_cmd.rc == 0
+    - (argocd_helm_status_cmd.stdout | default('{}') | from_json).info.status | default('') in ['pending-install', 'pending-upgrade', 'pending-rollback']
+  register: argocd_helm_uninstall_pending
+  changed_when: true
+
+# Synchronous until hooks/resources complete or --timeout (argocd_helm_timeout).
+- name: "Deploy Argo CD (Helm; pre-install/pre-upgrade hooks can take many minutes; max wait {{ argocd_helm_timeout }})"
+  ansible.builtin.command:
+    argv: "{{ ['helm', 'upgrade', '--install', argocd_release_name, 'argo/argo-cd', '--namespace', argocd_namespace, '--create-namespace', '--kubeconfig', app_kubeconfig, '--timeout', argocd_helm_timeout] + (argocd_helm_repo_server_probe_argv | default([])) + (argocd_helm_extra_args | default([])) }}"
+  when: deploy_argocd | bool
+  check_mode: false
+
+- name: Deploy sample demo app
+  ansible.builtin.copy:
+    dest: /tmp/demo-app.yaml
+    mode: "0644"
+    content: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: demo-frontend
+        namespace: {{ app_namespace }}
+      spec:
+        replicas: 2
+        selector:
+          matchLabels:
+            app: demo-frontend
+        template:
+          metadata:
+            labels:
+              app: demo-frontend
+          spec:
+            containers:
+              - name: app
+                image: nginx:stable
+                ports:
+                  - containerPort: 80
+      ---
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: demo-frontend
+        namespace: {{ app_namespace }}
+      spec:
+        selector:
+          app: demo-frontend
+        ports:
+          - port: 80
+            targetPort: 80
+  when: sample_app_enabled | bool
+
+- name: Apply sample demo app manifest
+  ansible.builtin.command:
+    argv:
+      - "{{ app_kubectl_cmd }}"
+      - --kubeconfig
+      - "{{ app_kubeconfig }}"
+      - apply
+      - -f
+      - /tmp/demo-app.yaml
+  when: sample_app_enabled | bool
+  check_mode: false

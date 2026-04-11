@@ -1,0 +1,17 @@
+---
+# LocalStack VM group variables (Docker engine from all.yml; container via roles/localstack).
+
+localstack_image: "localstack/localstack:latest"
+localstack_edge_port: 4566
+localstack_data_dir: "/srv/localstack"
+localstack_debug: false
+localstack_auth_token: "{{ vault_localstack_auth_token }}"
+
+# Unified LocalStack Docker image may require license activation; the role sets ACTIVATE_PRO=0 by default (see roles/localstack/defaults).
+# For full activation, set a free/paid token from https://app.localstack.cloud — use Ansible Vault, e.g. localstack_auth_token: "{{ vault_localstack_auth_token }}".
+
+# UFW (security_hardening): allow edge port + Docker-published port forwarding (same pattern as ci_cd).
+security_ufw_allow_forward_for_docker: true
+security_open_ports:
+  - 22
+  - "{{ localstack_edge_port | int }}"

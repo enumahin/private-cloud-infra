@@ -1,0 +1,8 @@
+---
+# common/k8s ensure admin.conf exists before logging Helm installs.
+- hosts: k8s_master
+  become: true
+  roles:
+    - { role: common, tags: ['always'] }
+    - { role: k8s, tags: ['always'] }
+    - { role: logging, tags: ['logging'] }

@@ -1,0 +1,51 @@
+---
+- name: Require Kubernetes admin kubeconfig
+  ansible.builtin.stat:
+    path: "{{ logging_kubeconfig }}"
+  register: logging_admin_conf
+
+- name: Fail if cluster kubeconfig is missing
+  ansible.builtin.fail:
+    msg: "{{ logging_kubeconfig }} not found. Bootstrap the cluster (e.g. kubeadm / 02-k8s.yml) before logging."
+  when: not logging_admin_conf.stat.exists
+
+- name: Ensure Helm is installed
+  ansible.builtin.shell: |
+    set -euo pipefail
+    command -v helm >/dev/null 2>&1 || curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+  args:
+    executable: /bin/bash
+  check_mode: false
+
+- name: Add Grafana Helm charts repository
+  ansible.builtin.shell: helm repo add grafana "{{ loki_chart_repo }}" || helm repo update
+  args:
+    executable: /bin/bash
+  check_mode: false
+
+- name: Update Helm repositories
+  ansible.builtin.command:
+    argv:
+      - helm
+      - repo
+      - update
+  check_mode: false
+
+- name: Deploy Loki stack with Promtail
+  ansible.builtin.command:
+    argv:
+      - helm
+      - upgrade
+      - --install
+      - "{{ loki_release_name }}"
+      - "{{ loki_chart_ref }}"
+      - --namespace
+      - "{{ loki_namespace }}"
+      - --create-namespace
+      - --kubeconfig
+      - "{{ logging_kubeconfig }}"
+      - --set
+      - promtail.enabled=true
+      - --set
+      - grafana.enabled=false
+  check_mode: false

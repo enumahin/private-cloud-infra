@@ -1,0 +1,81 @@
+---
+# One Kubernetes minor (k8s_try_version): key, sources, apt-get update + install; optional retry without arch=.
+# Uses apt-get (not the apt module) to match kubernetes.io and avoid python-apt cache/candidate quirks.
+# File-based dearmor avoids gpg + pipe + no TTY (SSH) triggering "cannot open '/dev/tty'".
+- name: Stat Kubernetes apt keyring
+  ansible.builtin.stat:
+    path: /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+  register: k8s_apt_keyring_stat
+
+# curl avoids get_url + urllib/HTTPSConnection(cert_file) breakage on Python 3.13+ with some Ansible builds.
+- name: Download Kubernetes apt Release.key ({{ k8s_try_version }})
+  ansible.builtin.command:
+    argv:
+      - curl
+      - -fsSL
+      - -o
+      - /tmp/kubernetes-apt-Release.key
+      - "{{ k8s_apt_base_url }}/core:/stable:/{{ k8s_try_version }}/deb/Release.key"
+  register: k8s_apt_release_key_dl
+  failed_when: k8s_apt_release_key_dl.rc | int != 0
+  changed_when: true
+
+- name: Add Kubernetes apt repository signing key ({{ k8s_try_version }})
+  ansible.builtin.command:
+    argv:
+      - gpg
+      - --batch
+      - --no-tty
+      - --yes
+      - -o
+      - /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+      - --dearmor
+      - /tmp/kubernetes-apt-Release.key
+  when:
+    - (k8s_apt_release_key_dl is changed) or not (k8s_apt_keyring_stat.stat.exists | bool)
+  register: k8s_gpg_dearmor
+
+- name: Configure Kubernetes apt repository ({{ k8s_try_version }})
+  ansible.builtin.copy:
+    dest: /etc/apt/sources.list.d/kubernetes.list
+    mode: "0644"
+    content: |
+      deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg{% if k8s_apt_include_arch | bool %} arch={{ k8s_apt_deb_arch }}{% endif %}] {{ k8s_apt_base_url }}/core:/stable:/{{ k8s_try_version }}/deb/ /
+
+- name: Install kubeadm, kubelet, kubectl with apt-get ({{ k8s_try_version }})
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update
+    apt-get -f install -y || true
+    apt-get install -y kubelet kubeadm kubectl
+  args:
+    executable: /bin/bash
+  register: k8s_k8s_pkg_install
+  changed_when: "'Unpacking' in (k8s_k8s_pkg_install.stdout | default('') ~ k8s_k8s_pkg_install.stderr | default(''))"
+  failed_when: k8s_k8s_pkg_install.rc | int != 0
+
+- name: Retry Kubernetes apt without deb arch= when install failed ({{ k8s_try_version }})
+  when:
+    - k8s_k8s_pkg_install is failed
+    - k8s_apt_include_arch | bool
+  block:
+    - name: Rewrite Kubernetes apt repository without arch
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/kubernetes.list
+        mode: "0644"
+        content: |
+          deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] {{ k8s_apt_base_url }}/core:/stable:/{{ k8s_try_version }}/deb/ /
+
+    - name: Install kubeadm, kubelet, kubectl with apt-get after dropping arch
+      ansible.builtin.shell: |
+        set -euo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        apt-get -f install -y || true
+        apt-get install -y kubelet kubeadm kubectl
+      args:
+        executable: /bin/bash
+      register: k8s_k8s_pkg_install
+      changed_when: "'Unpacking' in (k8s_k8s_pkg_install.stdout | default('') ~ k8s_k8s_pkg_install.stderr | default(''))"
+      failed_when: k8s_k8s_pkg_install.rc | int != 0

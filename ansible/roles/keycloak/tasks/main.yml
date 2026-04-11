@@ -1,0 +1,93 @@
+---
+- name: Require Kubernetes admin kubeconfig
+  ansible.builtin.stat:
+    path: "{{ keycloak_kubeconfig }}"
+  register: keycloak_admin_conf
+
+- name: Fail if cluster kubeconfig is missing
+  ansible.builtin.fail:
+    msg: "{{ keycloak_kubeconfig }} not found. Run playbooks/02-k8s.yml before Keycloak."
+  when: not keycloak_admin_conf.stat.exists
+
+- name: Fail when ingress enabled without hostname
+  ansible.builtin.fail:
+    msg: "Set keycloak_ingress_hostname when keycloak_ingress_enabled is true."
+  when:
+    - keycloak_ingress_enabled | bool
+    - (keycloak_ingress_hostname | default('') | trim | length) == 0
+
+- name: Ensure Helm is installed
+  ansible.builtin.shell: |
+    set -euo pipefail
+    command -v helm >/dev/null 2>&1 || curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+  args:
+    executable: /bin/bash
+  check_mode: false
+
+- name: Add Bitnami Helm repository
+  ansible.builtin.shell: helm repo add bitnami "{{ keycloak_chart_repo }}" || helm repo update
+  args:
+    executable: /bin/bash
+  register: keycloak_repo_add
+  changed_when: "'has been added' in (keycloak_repo_add.stdout | default(''))"
+  failed_when: false
+
+- name: Update Helm repositories
+  ansible.builtin.command:
+    argv:
+      - helm
+      - repo
+      - update
+  check_mode: false
+
+- name: Render Keycloak Helm values (credentials)
+  ansible.builtin.template:
+    src: keycloak-values.yaml.j2
+    dest: /tmp/keycloak-helm-values.ansible.yaml
+    mode: "0600"
+  no_log: true
+
+- name: Query Helm release status for Keycloak (detect stuck pending operation)
+  ansible.builtin.command:
+    argv:
+      - helm
+      - status
+      - "{{ keycloak_release_name }}"
+      - -n
+      - "{{ keycloak_namespace }}"
+      - -o
+      - json
+      - --kubeconfig
+      - "{{ keycloak_kubeconfig }}"
+  register: keycloak_helm_status_cmd
+  failed_when: false
+  changed_when: false
+
+- name: Uninstall Keycloak Helm release stuck in pending state
+  ansible.builtin.command:
+    argv:
+      - helm
+      - uninstall
+      - "{{ keycloak_release_name }}"
+      - -n
+      - "{{ keycloak_namespace }}"
+      - --kubeconfig
+      - "{{ keycloak_kubeconfig }}"
+      - --wait
+  when:
+    - keycloak_helm_clear_pending_release | default(true) | bool
+    - keycloak_helm_status_cmd.rc == 0
+    - (keycloak_helm_status_cmd.stdout | default('{}') | from_json).info.status | default('') in ['pending-install', 'pending-upgrade', 'pending-rollback']
+  register: keycloak_helm_uninstall_pending
+  changed_when: true
+
+- name: "Deploy Keycloak (Helm; max wait {{ keycloak_helm_timeout }})"
+  ansible.builtin.command:
+    argv: "{{ ['helm', 'upgrade', '--install', keycloak_release_name, keycloak_chart_ref, '--namespace', keycloak_namespace, '--create-namespace', '--kubeconfig', keycloak_kubeconfig, '--timeout', keycloak_helm_timeout, '-f', '/tmp/keycloak-helm-values.ansible.yaml'] + (keycloak_helm_extra_args | default([])) }}"
+  check_mode: false
+  register: keycloak_helm_deploy
+
+- name: Remove temporary Helm values file
+  ansible.builtin.file:
+    path: /tmp/keycloak-helm-values.ansible.yaml
+    state: absent

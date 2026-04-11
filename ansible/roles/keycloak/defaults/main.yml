@@ -1,0 +1,22 @@
+---
+# Bitnami Keycloak Helm chart (bundled PostgreSQL by default). https://github.com/bitnami/charts/tree/main/bitnami/keycloak
+keycloak_kubeconfig: "/etc/kubernetes/admin.conf"
+keycloak_namespace: "keycloak"
+keycloak_release_name: "keycloak"
+keycloak_chart_repo: "https://charts.bitnami.com/bitnami"
+keycloak_chart_ref: "bitnami/keycloak"
+keycloak_helm_timeout: "30m"
+keycloak_helm_clear_pending_release: true
+# Extra helm args, e.g. [--set, image.tag=...]
+keycloak_helm_extra_args: []
+
+keycloak_admin_user: "admin"
+# Override in group_vars / Vault for anything beyond a lab.
+keycloak_admin_password: "change-me-keycloak-admin"
+# Subchart PostgreSQL credentials (required when postgresql.enabled; chart may auto-generate if empty — we set explicitly for reproducible lab installs).
+keycloak_postgres_admin_password: "change-me-keycloak-postgres"
+keycloak_postgres_password: "change-me-keycloak-db"
+
+keycloak_ingress_enabled: false
+# Required when keycloak_ingress_enabled (e.g. keycloak.lab.local). Install ingress-nginx first (playbooks/07-ingress.yml).
+keycloak_ingress_hostname: ""

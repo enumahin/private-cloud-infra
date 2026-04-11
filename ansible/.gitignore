@@ -1,0 +1,4 @@
+# Ansible Vault password (see ansible.cfg vault_password_file)
+.vault_pass
+
+ansible/group_vars/localstack_secret.yml

@@ -1,0 +1,389 @@
+---
+# Ensures docker.io + daemon + PyPI docker>=7.1 + socket for docker_container.
+# Used by common (after optional docker.io) and by roles that use docker_container (defense in depth).
+- name: Check whether docker.io is installed
+  ansible.builtin.command: dpkg-query -W -f='${Status}' docker.io
+  register: docker_socket_dpkg_dockerio
+  changed_when: false
+  failed_when: false
+  tags:
+    - always
+
+# Match common role: only treat docker-ce as blocking docker.io when fully installed (Status: install ok installed).
+- name: Check whether Docker CE (docker-ce) is fully installed
+  ansible.builtin.shell: |
+    set -euo pipefail
+    st="$(dpkg-query -W -f='${Status}' docker-ce 2>/dev/null || true)"
+    test "$st" = 'install ok installed'
+  args:
+    executable: /bin/bash
+  register: docker_socket_dpkg_docker_ce
+  changed_when: false
+  failed_when: false
+  tags:
+    - always
+
+# Same policy as common role: always ensure docker.io via apt when not on docker-ce (idempotent).
+- name: Ensure docker.io package is installed
+  ansible.builtin.apt:
+    name: docker.io
+    state: present
+    install_recommends: true
+    update_cache: true
+  when: docker_socket_dpkg_docker_ce.rc != 0
+  register: docker_socket_pkg_dockerio
+  tags:
+    - always
+
+- name: Reload systemd and enable Docker units after docker.io install
+  ansible.builtin.shell: |
+    set -euo pipefail
+    systemctl daemon-reload
+    systemctl enable --now docker.socket
+    systemctl enable --now docker.service
+  args:
+    executable: /bin/bash
+  when:
+    - docker_socket_pkg_dockerio is defined
+    - not (docker_socket_pkg_dockerio.skipped | default(false))
+    - docker_socket_pkg_dockerio is succeeded
+    - docker_socket_pkg_dockerio is changed
+  register: docker_socket_enable_units
+  changed_when: "'Created symlink' in (docker_socket_enable_units.stderr | default('') ~ docker_socket_enable_units.stdout | default(''))"
+  failed_when: false
+  tags:
+    - always
+
+# docker-ce needs containerd; failed units stay dead until reset-failed. Use set +e so one missing unit does not abort the rest.
+- name: Ensure Docker socket and service are running
+  ansible.builtin.shell: |
+    set +e
+    systemctl daemon-reload
+    systemctl reset-failed docker.service docker.socket containerd.service 2>/dev/null
+    systemctl enable containerd 2>/dev/null
+    systemctl start containerd 2>/dev/null
+    systemctl enable docker.socket docker.service 2>/dev/null
+    systemctl start docker.socket 2>/dev/null
+    systemctl start docker.service 2>/dev/null
+    systemctl is-active --quiet docker.service || systemctl start docker 2>/dev/null
+  args:
+    executable: /bin/bash
+  changed_when: false
+  failed_when: false
+  tags:
+    - always
+
+- name: Check Docker API socket before optional apt recovery
+  ansible.builtin.stat:
+    path: /run/docker.sock
+    follow: true
+  register: docker_pre_wait_sock
+  tags:
+    - always
+
+# Masked units, broken deps, or partial docker-ce installs leave no socket; main.yml repair may not run (e.g. race) or may not unmask.
+- name: Unmask Docker units, apt-fix, and reconcile engine packages when socket missing
+  ansible.builtin.shell: |
+    set +e
+    export DEBIAN_FRONTEND=noninteractive
+    systemctl unmask docker.service docker.socket 2>/dev/null
+    apt-get update -qq
+    apt-get -f install -y -qq
+    if dpkg -s docker-ce >/dev/null 2>&1; then
+      apt-get install -y -qq docker-ce docker-ce-cli containerd.io || true
+    fi
+    if dpkg -s docker.io >/dev/null 2>&1; then
+      apt-get install -y -qq --reinstall docker.io || true
+    fi
+    systemctl daemon-reload
+    systemctl reset-failed docker.service docker.socket containerd.service 2>/dev/null
+    systemctl enable containerd docker.socket docker.service 2>/dev/null
+    systemctl restart containerd 2>/dev/null
+    systemctl start docker.socket 2>/dev/null
+    systemctl restart docker.service 2>/dev/null
+  args:
+    executable: /bin/bash
+  when:
+    - common_docker_pre_wait_apt_recovery | default(true) | bool
+    - not ((docker_pre_wait_sock.stat.exists | default(false)) and (docker_pre_wait_sock.stat.issock | default(false)))
+  register: docker_pre_wait_recovery
+  changed_when: false
+  failed_when: false
+  tags:
+    - always
+
+# Prefer pip: apt `python3-docker` ships docker-py < 7.1 and shadows site-packages → "http+docker" with urllib3 2.x (docker/docker-py#3256).
+- name: Ensure python3-pip (Docker SDK comes from PyPI, not apt python3-docker)
+  ansible.builtin.apt:
+    name: python3-pip
+    state: present
+  tags:
+    - always
+
+- name: Optionally install apt python3-docker (not recommended — conflicts with pip docker>=7.1)
+  ansible.builtin.apt:
+    name: python3-docker
+    state: present
+  when: common_install_apt_python3_docker | default(false) | bool
+  tags:
+    - always
+
+- name: Remove apt python3-docker when using pip SDK (purge old docker-py from dist-packages)
+  ansible.builtin.apt:
+    name: python3-docker
+    state: absent
+    purge: true
+  when:
+    - not (common_install_apt_python3_docker | default(false) | bool)
+    - (ansible_facts.get('os_family', '') == 'Debian') or (ansible_os_family | default('') == 'Debian')
+  failed_when: false
+  tags:
+    - always
+
+# Interpreter Ansible uses for modules: discovered_interpreter_python matches module subprocess; do not rely only on ansible_facts.python.
+- name: Set fact — Python executable for Docker SDK (match Ansible module runtime)
+  ansible.builtin.set_fact:
+    ansible_docker_module_python: "{{ ansible_facts.get('discovered_interpreter_python') or ansible_facts.get('python', {}).get('executable') or '/usr/bin/python3' }}"
+  tags:
+    - always
+
+# PyPI docker>=7.1.0 fixes urllib3/requests. Install on discovered interpreter and every /usr/bin/python3.* that has pip (Ansible may use 3.12 while `python3` is 3.11).
+- name: Install or upgrade PyPI docker package for urllib3/requests compatibility
+  ansible.builtin.shell: |
+    set -euo pipefail
+    MAIN={{ ansible_docker_module_python | quote }}
+    install_sdk() {
+      local py="$1"
+      [ -x "$py" ] || return 0
+      if ! "$py" -m pip --version >/dev/null 2>&1; then
+        return 0
+      fi
+      PIP_BREAK_SYSTEM_PACKAGES=1 "$py" -m pip install --upgrade --ignore-installed \
+        --break-system-packages 'docker>=7.1.0'
+    }
+    if ! "$MAIN" -m pip --version >/dev/null 2>&1; then
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq
+      apt-get install -y -qq python3-pip
+    fi
+    install_sdk "$MAIN"
+    shopt -s nullglob
+    for py in /usr/bin/python3.[0-9]*; do
+      [ -x "$py" ] || continue
+      [ "$py" = "$MAIN" ] && continue
+      install_sdk "$py" || true
+    done
+  args:
+    executable: /bin/bash
+  environment:
+    PIP_BREAK_SYSTEM_PACKAGES: "1"
+  register: docker_pypi_upgrade
+  changed_when: >-
+    'Successfully installed' in ((docker_pypi_upgrade.stdout | default('')) ~ (docker_pypi_upgrade.stderr | default('')))
+    or 'Installing collected packages' in ((docker_pypi_upgrade.stdout | default('')) ~ (docker_pypi_upgrade.stderr | default('')))
+  when: (ansible_facts.get('os_family', '') == 'Debian') or (ansible_os_family | default('') == 'Debian')
+  tags:
+    - always
+
+- name: Verify Docker SDK for Python is new enough (>= 7.1) for community.docker
+  ansible.builtin.command:
+    argv:
+      - "{{ ansible_docker_module_python }}"
+      - -c
+      - |
+        import sys
+        import docker
+        parts = docker.__version__.split(".")[:3]
+        while len(parts) < 3:
+            parts.append("0")
+        t = tuple(int(x) for x in parts)
+        if t < (7, 1, 0):
+            sys.stderr.write("docker " + docker.__version__ + " < 7.1.0\n")
+            sys.exit(1)
+  register: docker_py_version_assert
+  changed_when: false
+  failed_when: docker_py_version_assert.rc != 0
+  when: (ansible_facts.get('os_family', '') == 'Debian') or (ansible_os_family | default('') == 'Debian')
+  tags:
+    - always
+
+# docker-py reads $DOCKER_CONFIG/config.json; a broken root ~/.docker (TLS contexts, missing cert paths) causes FileNotFoundError in the module.
+- name: Directory for Ansible-only Docker client config
+  ansible.builtin.file:
+    path: /var/lib/ansible-docker-isolated
+    state: directory
+    mode: "0700"
+  tags:
+    - always
+
+- name: Minimal Docker config.json for Ansible (no CLI contexts / TLS)
+  ansible.builtin.copy:
+    dest: /var/lib/ansible-docker-isolated/config.json
+    mode: "0600"
+    content: |
+      {"auths": {}}
+  tags:
+    - always
+
+# One shell: wait + emit exactly one line (unix URL). Uses a bash array — multiline $paths word-split is fragile on some hosts.
+- name: Wait for Docker API socket and print unix URL for docker-py
+  tags:
+    - always
+  block:
+    - name: Poll until Docker/Podman unix socket exists
+      ansible.builtin.shell: |
+        set -euo pipefail
+        max="{{ common_docker_socket_wait_seconds | default(300) | int }}"
+        SOCKETS=(
+          /var/run/docker.sock
+          /run/docker.sock
+          /var/snap/docker/common/run/docker.sock
+          /run/podman/podman.sock
+          /var/run/podman/podman.sock
+          /run/user/0/docker.sock
+        )
+        for ((attempt=1; attempt<=max; attempt++)); do
+          for p in "${SOCKETS[@]}"; do
+            if [ -S "${p}" ]; then
+              real="${p}"
+              r="$(readlink -f "${p}" 2>/dev/null || true)"
+              if [ -n "${r}" ]; then
+                real="${r}"
+              fi
+              echo "unix://${real}"
+              exit 0
+            fi
+          done
+          if (( attempt % 30 == 0 )); then
+            systemctl start containerd 2>/dev/null || true
+            systemctl start docker.socket 2>/dev/null || true
+            systemctl start docker.service 2>/dev/null || true
+          fi
+          sleep 1
+        done
+        echo "No Docker/Podman unix socket after ${max}s." >&2
+        exit 1
+      args:
+        executable: /bin/bash
+      register: docker_socket_url_resolve
+      changed_when: false
+      failed_when: >-
+        (not (docker_socket_url_resolve.skipped | default(false) | bool))
+        and (docker_socket_url_resolve.rc | default(1) | int != 0)
+      check_mode: false
+
+  rescue:
+    - name: Collect Docker daemon diagnostics after socket wait failure
+      ansible.builtin.shell: |
+        set +e
+        echo "=== systemctl is-active ==="
+        systemctl is-active containerd docker.socket docker.service 2>&1 || true
+        echo "=== systemctl status containerd ==="
+        systemctl status containerd --no-pager -l 2>&1 | head -n 40 || true
+        echo "=== systemctl status docker.service ==="
+        systemctl status docker.service --no-pager -l 2>&1 | head -n 40 || true
+        echo "=== journalctl docker + containerd (last 50 lines) ==="
+        journalctl -u docker.service -u containerd -n 50 --no-pager 2>&1 || true
+      args:
+        executable: /bin/bash
+      register: docker_socket_wait_diag
+      changed_when: false
+      failed_when: false
+
+    - name: Fail with Docker socket wait diagnostics
+      ansible.builtin.fail:
+        msg: >-
+          Docker API socket did not appear within {{ common_docker_socket_wait_seconds | default(300) }}s.
+          Unprivileged LXC/nested containers often cannot run Docker — use a privileged CT/VM or set common_install_docker: false.
+          If offline, set common_docker_repair_when_socket_missing: false and install Docker manually.
+          Diagnostics:
+          {{ docker_socket_wait_diag.stdout | default('(no diagnostic output)') }}
+
+# regex_replace('^unix://','') can strip to an empty path for unix:///… on some Ansible/Jinja builds; replace first prefix only.
+- name: Publish Docker socket facts for docker_container
+  ansible.builtin.set_fact:
+    docker_socket_url: "{{ _docker_u }}"
+    docker_socket_path: "{{ _docker_p }}"
+  vars:
+    _raw_out: "{{ docker_socket_url_resolve.stdout | default('', true) | trim }}"
+    _line0: "{{ (docker_socket_url_resolve.stdout_lines | default([])) | first | default('', true) | trim }}"
+    _docker_u: "{{ _raw_out if (_raw_out | length) > 0 else _line0 }}"
+    _docker_p: "{{ _docker_u | replace('unix://', '', 1) | trim }}"
+  tags:
+    - always
+
+# When the wait script was skipped (e.g. check mode) or stdout was not captured, still locate a real socket on disk.
+- name: Fallback discover Docker socket when primary resolve left empty path
+  ansible.builtin.shell: |
+    set -euo pipefail
+    SOCKETS=(
+      /var/run/docker.sock
+      /run/docker.sock
+      /var/snap/docker/common/run/docker.sock
+      /run/podman/podman.sock
+      /var/run/podman/podman.sock
+      /run/user/0/docker.sock
+    )
+    for p in "${SOCKETS[@]}"; do
+      if [ -S "${p}" ]; then
+        real="${p}"
+        r="$(readlink -f "${p}" 2>/dev/null || true)"
+        if [ -n "${r}" ]; then
+          real="${r}"
+        fi
+        echo "unix://${real}"
+        exit 0
+      fi
+    done
+    exit 1
+  args:
+    executable: /bin/bash
+  register: docker_socket_fallback
+  changed_when: false
+  failed_when: false
+  check_mode: false
+  when: (docker_socket_path | default('') | trim | length) == 0
+  tags:
+    - always
+
+- name: Merge fallback into Docker socket facts
+  ansible.builtin.set_fact:
+    docker_socket_url: "{{ _fb_u }}"
+    docker_socket_path: "{{ _fb_u | replace('unix://', '', 1) | trim }}"
+  vars:
+    _fb_line: "{{ docker_socket_fallback.stdout | default('', true) | trim }}"
+    _fb_u: "{{ _fb_line }}"
+  when:
+    - (docker_socket_path | default('') | trim | length) == 0
+    - docker_socket_fallback is defined
+    - not (docker_socket_fallback.skipped | default(false))
+    - docker_socket_fallback.rc | default(1) | int == 0
+    - (_fb_line | length) >= 12
+  tags:
+    - always
+
+- name: Fail when Docker socket path fact is empty (unexpected resolve output)
+  ansible.builtin.fail:
+    msg: >-
+      Docker socket path is empty after parsing. rc={{ docker_socket_url_resolve.rc | default('?') }}
+      stdout={{ docker_socket_url_resolve.stdout | default('') | to_json }}
+      stderr={{ docker_socket_url_resolve.stderr | default('') | to_json }}
+  when: (docker_socket_path | default('') | trim | length) == 0
+  tags:
+    - always
+
+- name: Stat resolved Docker socket path (fail fast if not on disk)
+  ansible.builtin.stat:
+    path: "{{ docker_socket_path }}"
+    follow: true
+  register: docker_socket_path_stat
+  tags:
+    - always
+
+- name: Fail when Docker socket path is not a socket
+  ansible.builtin.fail:
+    msg: >-
+      Expected Docker socket at {{ docker_socket_path }} but it is missing or not a socket.
+  when: not (docker_socket_path_stat.stat.exists | default(false) and docker_socket_path_stat.stat.issock | default(false))
+  tags:
+    - always

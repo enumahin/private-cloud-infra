@@ -1,0 +1,246 @@
+---
+# Ensures PyPI docker SDK + socket; sets docker_socket_url / docker_socket_path (see common docker_socket_ready.yml).
+- name: Ensure Docker API is ready for observability containers
+  ansible.builtin.include_tasks:
+    file: "{{ role_path }}/../common/tasks/docker_socket_ready.yml"
+
+# --- Prometheus (docker CLI avoids Python docker-py / http+docker) ---
+- name: Run Prometheus container (docker CLI)
+  when: observability_use_docker_cli | default(true) | bool
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export DOCKER_HOST="{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    export DOCKER_CONFIG=/var/lib/ansible-docker-isolated
+    NAME="prometheus"
+    IMAGE="{{ prometheus_image }}"
+    FMT_NAME='{{ "{{" }}.Names{{ "}}" }}'
+    FMT_RUN='{{ "{{" }}.State.Running{{ "}}" }}'
+    FMT_IMG='{{ "{{" }}.Config.Image{{ "}}" }}'
+    if docker ps -a --format "$FMT_NAME" | grep -qx "$NAME"; then
+      HAVE=$(docker inspect "$NAME" --format "$FMT_IMG" 2>/dev/null || true)
+      if [ -n "$HAVE" ] && [ "$HAVE" != "$IMAGE" ]; then
+        docker rm -f "$NAME"
+      elif docker inspect "$NAME" --format "$FMT_RUN" 2>/dev/null | grep -qx true; then
+        exit 0
+      else
+        docker start "$NAME"
+        exit 0
+      fi
+    fi
+    docker pull "$IMAGE"
+    docker run -d \
+      --name "$NAME" \
+      --restart always \
+      -p {{ prometheus_port | int }}:9090 \
+      "$IMAGE"
+  args:
+    executable: /bin/bash
+  register: observability_prom_docker_cli
+  changed_when: >
+    observability_prom_docker_cli.rc == 0 and (
+      (observability_prom_docker_cli.stdout | default('') | trim | length) > 0
+      or (observability_prom_docker_cli.stderr | default('') | trim | length) > 0
+    )
+
+- name: Run Prometheus container (community.docker)
+  when: not (observability_use_docker_cli | default(true) | bool)
+  environment:
+    DOCKER_CONFIG: /var/lib/ansible-docker-isolated
+    DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+  community.docker.docker_container:
+    name: prometheus
+    image: "{{ prometheus_image }}"
+    state: started
+    restart_policy: always
+    tls: false
+    validate_certs: false
+    docker_host: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    published_ports:
+      - "{{ prometheus_port }}:9090"
+
+# --- Grafana ---
+- name: Run Grafana container (docker CLI)
+  when: observability_use_docker_cli | default(true) | bool
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export DOCKER_HOST="{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    export DOCKER_CONFIG=/var/lib/ansible-docker-isolated
+    NAME="grafana"
+    IMAGE="{{ grafana_image }}"
+    FMT_NAME='{{ "{{" }}.Names{{ "}}" }}'
+    FMT_RUN='{{ "{{" }}.State.Running{{ "}}" }}'
+    FMT_IMG='{{ "{{" }}.Config.Image{{ "}}" }}'
+    if docker ps -a --format "$FMT_NAME" | grep -qx "$NAME"; then
+      HAVE=$(docker inspect "$NAME" --format "$FMT_IMG" 2>/dev/null || true)
+      if [ -n "$HAVE" ] && [ "$HAVE" != "$IMAGE" ]; then
+        docker rm -f "$NAME"
+      elif docker inspect "$NAME" --format "$FMT_RUN" 2>/dev/null | grep -qx true; then
+        exit 0
+      else
+        docker start "$NAME"
+        exit 0
+      fi
+    fi
+    docker pull "$IMAGE"
+    docker run -d \
+      --name "$NAME" \
+      --restart always \
+      -p {{ grafana_port | int }}:3000 \
+      "$IMAGE"
+  args:
+    executable: /bin/bash
+  register: observability_grafana_docker_cli
+  changed_when: >
+    observability_grafana_docker_cli.rc == 0 and (
+      (observability_grafana_docker_cli.stdout | default('') | trim | length) > 0
+      or (observability_grafana_docker_cli.stderr | default('') | trim | length) > 0
+    )
+
+- name: Run Grafana container (community.docker)
+  when: not (observability_use_docker_cli | default(true) | bool)
+  environment:
+    DOCKER_CONFIG: /var/lib/ansible-docker-isolated
+    DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+  community.docker.docker_container:
+    name: grafana
+    image: "{{ grafana_image }}"
+    state: started
+    restart_policy: always
+    tls: false
+    validate_certs: false
+    docker_host: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    published_ports:
+      - "{{ grafana_port }}:3000"
+
+# --- Vault (lab dev) ---
+- name: Run Vault container — lab dev (docker CLI)
+  when:
+    - observability_use_docker_cli | default(true) | bool
+    - vault_dev_mode | bool
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export DOCKER_HOST="{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    export DOCKER_CONFIG=/var/lib/ansible-docker-isolated
+    NAME="vault"
+    IMAGE="{{ vault_image }}"
+    FMT_NAME='{{ "{{" }}.Names{{ "}}" }}'
+    FMT_RUN='{{ "{{" }}.State.Running{{ "}}" }}'
+    FMT_IMG='{{ "{{" }}.Config.Image{{ "}}" }}'
+    if docker ps -a --format "$FMT_NAME" | grep -qx "$NAME"; then
+      HAVE=$(docker inspect "$NAME" --format "$FMT_IMG" 2>/dev/null || true)
+      if [ -n "$HAVE" ] && [ "$HAVE" != "$IMAGE" ]; then
+        docker rm -f "$NAME"
+      elif docker inspect "$NAME" --format "$FMT_RUN" 2>/dev/null | grep -qx true; then
+        exit 0
+      else
+        docker start "$NAME"
+        exit 0
+      fi
+    fi
+    docker pull "$IMAGE"
+    docker run -d \
+      --name "$NAME" \
+      --restart always \
+      --cap-add IPC_LOCK \
+      -p 8200:8200 \
+      -e "VAULT_DEV_ROOT_TOKEN_ID={{ vault_lab_root_token | default('change-me-vault-lab-token') }}" \
+      -e "VAULT_DEV_LISTEN_ADDRESS=0.0.0.0:8200" \
+      "$IMAGE"
+  args:
+    executable: /bin/bash
+  register: observability_vault_docker_cli
+  changed_when: >
+    observability_vault_docker_cli.rc == 0 and (
+      (observability_vault_docker_cli.stdout | default('') | trim | length) > 0
+      or (observability_vault_docker_cli.stderr | default('') | trim | length) > 0
+    )
+
+- name: Run Vault container (lab dev — community.docker)
+  when:
+    - not (observability_use_docker_cli | default(true) | bool)
+    - vault_dev_mode | bool
+  environment:
+    DOCKER_CONFIG: /var/lib/ansible-docker-isolated
+    DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+  community.docker.docker_container:
+    name: vault
+    image: "{{ vault_image }}"
+    state: started
+    restart_policy: always
+    tls: false
+    validate_certs: false
+    docker_host: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    published_ports:
+      - "8200:8200"
+    capabilities:
+      - IPC_LOCK
+    env:
+      VAULT_DEV_ROOT_TOKEN_ID: "{{ vault_lab_root_token | default('change-me-vault-lab-token') }}"
+      VAULT_DEV_LISTEN_ADDRESS: "0.0.0.0:8200"
+
+# --- Vault (production image defaults) ---
+- name: Run Vault container — production (docker CLI)
+  when:
+    - observability_use_docker_cli | default(true) | bool
+    - not (vault_dev_mode | bool)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export DOCKER_HOST="{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    export DOCKER_CONFIG=/var/lib/ansible-docker-isolated
+    NAME="vault"
+    IMAGE="{{ vault_image }}"
+    FMT_NAME='{{ "{{" }}.Names{{ "}}" }}'
+    FMT_RUN='{{ "{{" }}.State.Running{{ "}}" }}'
+    FMT_IMG='{{ "{{" }}.Config.Image{{ "}}" }}'
+    if docker ps -a --format "$FMT_NAME" | grep -qx "$NAME"; then
+      HAVE=$(docker inspect "$NAME" --format "$FMT_IMG" 2>/dev/null || true)
+      if [ -n "$HAVE" ] && [ "$HAVE" != "$IMAGE" ]; then
+        docker rm -f "$NAME"
+      elif docker inspect "$NAME" --format "$FMT_RUN" 2>/dev/null | grep -qx true; then
+        exit 0
+      else
+        docker start "$NAME"
+        exit 0
+      fi
+    fi
+    docker pull "$IMAGE"
+    docker run -d \
+      --name "$NAME" \
+      --restart always \
+      --cap-add IPC_LOCK \
+      -p 8200:8200 \
+      "$IMAGE"
+  args:
+    executable: /bin/bash
+  register: observability_vault_prod_docker_cli
+  changed_when: >
+    observability_vault_prod_docker_cli.rc == 0 and (
+      (observability_vault_prod_docker_cli.stdout | default('') | trim | length) > 0
+      or (observability_vault_prod_docker_cli.stderr | default('') | trim | length) > 0
+    )
+
+- name: Run Vault container (production — community.docker)
+  when:
+    - not (observability_use_docker_cli | default(true) | bool)
+    - not (vault_dev_mode | bool)
+  environment:
+    DOCKER_CONFIG: /var/lib/ansible-docker-isolated
+    DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+  community.docker.docker_container:
+    name: vault
+    image: "{{ vault_image }}"
+    state: started
+    restart_policy: always
+    tls: false
+    validate_certs: false
+    docker_host: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    published_ports:
+      - "8200:8200"
+    capabilities:
+      - IPC_LOCK
+
+- name: Install Trivy
+  ansible.builtin.shell: |
+    curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh
+  args:
+    creates: /usr/local/bin/trivy

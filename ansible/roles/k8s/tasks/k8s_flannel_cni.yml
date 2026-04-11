@@ -1,0 +1,19 @@
+---
+# Without a CNI, nodes stay NotReady (node.kubernetes.io/not-ready taint) and Helm hooks (e.g. ingress-nginx admission) cannot schedule.
+- name: Stat admin kubeconfig for CNI apply
+  ansible.builtin.stat:
+    path: /etc/kubernetes/admin.conf
+  register: k8s_cni_admin
+
+- name: Apply Flannel CNI manifest
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export PATH="{{ k8s_standard_path }}:${PATH:-}"
+    export KUBECONFIG=/etc/kubernetes/admin.conf
+    kubectl apply -f "{{ k8s_flannel_manifest_url }}"
+  args:
+    executable: /bin/bash
+  when: k8s_cni_admin.stat.exists
+  register: k8s_flannel_apply
+  changed_when: >-
+    ('created' in (k8s_flannel_apply.stdout | default(''))) or ('configured' in (k8s_flannel_apply.stdout | default('')))

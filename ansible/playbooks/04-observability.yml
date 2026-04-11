@@ -1,0 +1,6 @@
+---
+- hosts: observability
+  become: true
+  roles:
+    - common
+    - observability

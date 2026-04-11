@@ -1,0 +1,9 @@
+---
+# Ensures kubeadm init (admin.conf) and kubectl before Vault↔Kubernetes auth tasks.
+# common/k8s use tag "always" so --tags vault_k8s still bootstraps the cluster first.
+- hosts: k8s_master
+  become: true
+  roles:
+    - { role: common, tags: ['always'] }
+    - { role: k8s, tags: ['always'] }
+    - { role: vault_k8s, tags: ['vault_k8s'] }

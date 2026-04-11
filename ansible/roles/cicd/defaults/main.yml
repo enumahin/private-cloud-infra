@@ -1,0 +1,26 @@
+---
+# true = manage containers with `docker` CLI (Go client). Avoids Python docker-py/urllib3 "http+docker" issues on some hosts.
+# false = use community.docker.docker_container (requires PyPI docker>=7.1 on the target).
+cicd_use_docker_cli: true
+
+gitlab_image: "gitlab/gitlab-ce:latest"
+gitlab_http_port: 80
+gitlab_https_port: 443
+# Host port for GitLab git-over-SSH; must not be 22 (sshd uses it on the VM).
+gitlab_ssh_port: 2222
+# GitLab Container Registry (nginx inside container); must match registry_config + UFW. Publish host:container.
+gitlab_registry_port: 5050
+# Omnibus external_url — must match the URL users type in the browser (http://<ip-or-dns>). If unset, defaults to http://<ansible_default_ipv4.address>. Wrong/missing URL often causes a blank GitLab UI (Vue assets/API base mismatch).
+gitlab_external_url: ""
+# GitLab recommends ≥256m for webpack/Puma; low shm can contribute to odd UI failures.
+gitlab_docker_shm_size: "256m"
+# Wait for /srv/gitlab/config/gitlab.rb before patching external_url (disable if GitLab is intentionally absent).
+cicd_wait_for_gitlab_config: true
+gitlab_data_dir: "/srv/gitlab"
+# Community Build (active). The old `lts-community` tag can show "no longer active" in the UI — use `community` or `latest`.
+sonarqube_image: "sonarqube:community"
+sonarqube_port: 9000
+# Bind mounts: data (incl. embedded DB), logs, extensions (plugins). Conf stays in the image; override via env if needed.
+sonarqube_data_dir: "/srv/sonarqube"
+# Set false to skip SonarQube (saves RAM); docker CLI path respects this too.
+run_sonarqube: true

@@ -1,0 +1,8 @@
+---
+ingress_controller: "nginx"
+ingress_namespace: "ingress-nginx"
+# Helm has no progress output until done; first install can sit quietly for many minutes (see ingress_helm_timeout in role defaults).
+# If pre-install hooks still time out after 45m, uncomment (lab only — disables validating admission webhook):
+# ingress_helm_extra_args:
+#   - --set
+#   - controller.admissionWebhooks.enabled=false

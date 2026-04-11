@@ -1,0 +1,10 @@
+---
+# Ensures kubeadm init has run (admin.conf). k8s role skips init if /etc/kubernetes/admin.conf exists.
+# Full cluster (workers join): run playbooks/02-k8s.yml as well.
+# common/k8s use tag "always" so --tags ingress still bootstraps the cluster first.
+- hosts: k8s_master
+  become: true
+  roles:
+    - { role: common, tags: ['always'] }
+    - { role: k8s, tags: ['always'] }
+    - { role: ingress, tags: ['ingress'] }

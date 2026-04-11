@@ -1,0 +1,6 @@
+---
+# Keycloak (Helm on k8s_master). Override secrets with Ansible Vault — see roles/keycloak/defaults/main.yml.
+# Ingress: set keycloak_ingress_enabled: true and keycloak_ingress_hostname (run playbooks/07-ingress.yml first).
+# keycloak_admin_password: "..."
+# keycloak_postgres_admin_password: "..."
+# keycloak_postgres_password: "..."

@@ -1,0 +1,152 @@
+# ------------------------------------------------------------------------------
+# Proxmox access
+# Two auth methods (use one):
+# 1) API token (recommended): pm_api_token_id must be "user@realm!tokenid" (e.g. root@pam!terraform)
+# 2) Password: pm_user (e.g. root@pam) + pm_password
+# Any variable can be set via TF_VAR_<name>; see env.example.
+# ------------------------------------------------------------------------------
+variable "pm_api_url" {
+  default     = "https://192.168.11.108:8006/api2/json"
+  description = "Proxmox API URL; override with TF_VAR_pm_api_url"
+}
+variable "pm_api_token_id" {
+  default     = "terraform@pam!TerrafformID"
+  sensitive   = true
+  description = "API token ID in format user@realm!tokenid (e.g. root@pam!terraform); required if using token auth"
+}
+variable "pm_api_token_secret" {
+  default     = "047db75c-ed5d-46fa-a821-2eebe4f6e0bd"
+  sensitive   = true
+  description = "API token secret; use with pm_api_token_id"
+}
+
+variable "pm_tls_insecure" {
+  default     = true
+  description = "Allow insecure TLS; override with TF_VAR_pm_tls_insecure"
+}
+
+# LXC container template: must be a vztmpl path (e.g. from Datacenter → storage → local → CT Templates).
+# Use "Template" only for QEMU clone; for LXC use e.g. local:vztmpl/ubuntu-22.04-standard_22.04-1_amd64.tar.zst
+variable "ubuntu_template" {
+  default     = "local:vztmpl/ubuntu-22.04-standard_22.04-1_amd64.tar.zst"
+  description = "LXC ostemplate path (storage:vztmpl/file.tar.zst); not the QEMU VM template name"
+}
+
+# Proxmox node name (e.g. "pve" for single node; required by provider)
+variable "target_node" {
+  default     = "pve"
+  description = "Proxmox node to create VMs/LXCs on; override with TF_VAR_target_node"
+}
+
+# VM disk storage (e.g. local-lvm); matches Proxmox UI "Storage" on Disks tab
+variable "vm_storage" {
+  default     = "local-lvm"
+  description = "Storage for VM disks"
+}
+
+# VM CPU type (Proxmox UI: CPU → Type); e.g. x86-64-v2-AES for AES-NI
+variable "vm_cpu_type" {
+  default     = "x86-64-v2-AES"
+  description = "CPU type for QEMU VMs"
+}
+
+# LXC root password (required by provider for creation)
+variable "lxc_password" {
+  default     = "changeme"
+  sensitive   = true
+  description = "Root password for LXC containers; set TF_VAR_lxc_password or in tfvars"
+}
+
+# Create QEMU VMs by full-cloning a template (vm_use_clone=true) or from ISO (vm_use_clone=false).
+# When true: use vm_template and full_clone; clone gets template disk (provider clone path can hang; use ISO if it does).
+# When false: create from vm_iso and disk block (disk size from k8s_*_disk, ci_cd_disk, obs_disk). Requires vm_iso on Proxmox.
+# Memory and CPU are always applied from Terraform for both modes.
+variable "vm_use_clone" {
+  default     = true
+  description = "If true, create VMs by full-cloning vm_template; if false, create from vm_iso"
+}
+variable "vm_template" {
+  default     = "template"
+  description = "Source VM/template VMID or name for full clone (e.g. 106); required when vm_use_clone=true"
+}
+
+# ------------------------------------------------------------------------------
+# Multi-AZ network (simulated: one host, three bridges/subnets)
+# ------------------------------------------------------------------------------
+variable "az1_bridge" { default = "vmbr10" }
+variable "az1_gateway" { default = "192.168.11.1" }
+variable "az1_cidr" { default = "192.168.11.0/24" }
+
+variable "az2_bridge" { default = "vmbr11" }
+variable "az2_gateway" { default = "192.168.11.1" }
+variable "az2_cidr" { default = "192.168.11.0/24" }
+
+variable "az3_bridge" { default = "vmbr12" }
+variable "az3_gateway" { default = "192.168.11.1" }
+variable "az3_cidr" { default = "192.168.11.0/24" }
+
+# Legacy single-bridge fallback (if AZ bridges not created yet); Proxmox default is vmbr0
+variable "bridge" { default = "vmbr0" }
+# Main network gateway (e.g. router); used when use_multi_az=false or use_az_bridges=false
+variable "gateway" { default = "192.168.11.1" }
+# When true, use vmbr10/11/12 and per-AZ gateways (you must create those bridges on the host).
+# When false, all AZs use var.bridge (vmbr0) and var.gateway (192.168.11.1) — no extra vmbr needed.
+variable "use_az_bridges" { default = true }
+# When true, all AZs use var.gateway instead of per-AZ gateways (only if use_az_bridges=true)
+variable "use_single_gateway" { default = false }
+
+# ------------------------------------------------------------------------------
+# Node IPs. Defaults match use_az_bridges=true (vmbr10/11/12): AZ1=192.168.10.x,
+# AZ2=192.168.11.x, AZ3=192.168.12.x. For single bridge (use_az_bridges=false)
+# override in tfvars to 192.168.11.81–88/24.
+# ------------------------------------------------------------------------------
+# AZ1 (vmbr10): k8s-master, k8s-worker1, ci-cd, db1
+variable "k8s_master_ip" { default = "192.168.11.80/24" }
+variable "k8s_worker1_ip" { default = "192.168.11.81/24" }
+variable "ci_cd_ip" { default = "192.168.11.83/24" }
+variable "localstack_ip" { default = "192.168.11.88/24" }
+variable "db1_ip" { default = "192.168.11.85/24" }
+# AZ2 (vmbr11): k8s-worker2, observability, db2
+variable "k8s_worker2_ip" { default = "192.168.11.82/24" }
+variable "obs_ip" { default = "192.168.11.84/24" }
+variable "db2_ip" { default = "192.168.11.86/24" }
+# AZ3 (vmbr12): db3
+variable "db3_ip" { default = "192.168.11.87/24" }
+
+# ------------------------------------------------------------------------------
+# RAM & CPU
+# ------------------------------------------------------------------------------
+variable "k8s_master_ram" { default = 4096 } # MB
+variable "k8s_worker_ram" { default = 5120 }
+variable "ci_cd_ram" { default = 8000 }
+variable "obs_ram" { default = 3072 }
+variable "localstack_ram" { default = 2048 }
+variable "db_ram" { default = 1024 }
+
+variable "k8s_master_cores" { default = 2 }
+variable "k8s_worker_cores" { default = 2 }
+variable "ci_cd_cores" { default = 2 }
+variable "obs_cores" { default = 2 }
+variable "localstack_cores" { default = 2 }
+variable "db_cores" { default = 2 }
+
+# Disk sizes
+variable "k8s_master_disk" { default = "50G" }
+variable "k8s_worker_disk" { default = "60G" }
+variable "ci_cd_disk" { default = "120G" }
+variable "obs_disk" { default = "100G" }
+variable "localstack_disk" { default = "60G" }
+variable "db_disk" { default = "20G" }
+
+# Use multi-AZ bridges (set false to keep single bridge)
+variable "use_multi_az" { default = true }
+
+# Create timeouts: fail after this instead of hanging (e.g. "10m"). Lower to fail faster when debugging.
+variable "vm_create_timeout" {
+  default     = "10m"
+  description = "Timeout for QEMU VM create; use e.g. 5m to fail faster when provider hangs"
+}
+variable "lxc_create_timeout" {
+  default     = "5m"
+  description = "Timeout for LXC create; LXCs usually complete in ~1 min"
+}

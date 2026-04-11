@@ -1,0 +1,230 @@
+---
+- name: Create GitLab data directories
+  file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+  loop:
+    - "{{ gitlab_data_dir }}/config"
+    - "{{ gitlab_data_dir }}/logs"
+    - "{{ gitlab_data_dir }}/data"
+
+- name: Create SonarQube persistent directories (bind-mounted into container)
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: "0755"
+    owner: "1000"
+    group: "1000"
+  loop:
+    - "{{ sonarqube_data_dir }}/data"
+    - "{{ sonarqube_data_dir }}/logs"
+    - "{{ sonarqube_data_dir }}/extensions"
+  when: run_sonarqube | default(true) | bool
+
+# Ensures PyPI docker SDK + Docker API socket even when common skipped Docker tasks (e.g. --tags) or docker_pkg did not register.
+# Sets host facts docker_socket_url / docker_socket_path for community.docker (avoids wrong socket + TLS/context env issues).
+- name: Ensure Docker API is ready for CI/CD containers
+  ansible.builtin.include_tasks:
+    file: "{{ role_path }}/../common/tasks/docker_socket_ready.yml"
+
+- name: Resolve GitLab Omnibus external_url (SPA/API — blank UI if this does not match the browser URL)
+  ansible.builtin.set_fact:
+    gitlab_external_url_effective: >-
+      {% if gitlab_external_url is defined and (gitlab_external_url | string | trim | length) > 0 -%}
+      {{ gitlab_external_url | trim }}
+      {%- elif ansible_default_ipv4.address is defined -%}
+      http://{{ ansible_default_ipv4.address }}
+      {%- else -%}
+      http://127.0.0.1
+      {%- endif %}
+
+# Docker CLI uses the engine’s Unix socket directly — no Python docker-py (avoids urllib3 "http+docker" failures).
+- name: Run GitLab CE container (docker CLI)
+  when: cicd_use_docker_cli | default(true) | bool
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export DOCKER_HOST="{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    export DOCKER_CONFIG=/var/lib/ansible-docker-isolated
+    NAME="gitlab"
+    IMAGE="{{ gitlab_image }}"
+    FMT_NAME='{{ "{{" }}.Names{{ "}}" }}'
+    FMT_RUN='{{ "{{" }}.State.Running{{ "}}" }}'
+    FMT_IMG='{{ "{{" }}.Config.Image{{ "}}" }}'
+    if docker ps -a --format "$FMT_NAME" | grep -qx "$NAME"; then
+      HAVE=$(docker inspect "$NAME" --format "$FMT_IMG" 2>/dev/null || true)
+      if [ -n "$HAVE" ] && [ "$HAVE" != "$IMAGE" ]; then
+        docker rm -f "$NAME"
+      elif docker inspect "$NAME" --format "$FMT_RUN" 2>/dev/null | grep -qx true; then
+        exit 0
+      else
+        docker start "$NAME"
+        exit 0
+      fi
+    fi
+    docker pull "$IMAGE"
+    docker run -d \
+      --name "$NAME" \
+      --restart always \
+      --shm-size {{ gitlab_docker_shm_size | default('256m') }} \
+      -p {{ gitlab_http_port | int }}:80 \
+      -p {{ gitlab_https_port | int }}:443 \
+      -p {{ gitlab_ssh_port | int }}:22 \
+      -p {{ gitlab_registry_port | int }}:{{ gitlab_registry_port | int }} \
+      -v "{{ gitlab_data_dir }}/config:/etc/gitlab" \
+      -v "{{ gitlab_data_dir }}/logs:/var/log/gitlab" \
+      -v "{{ gitlab_data_dir }}/data:/var/opt/gitlab" \
+      -e "GITLAB_OMNIBUS_CONFIG=external_url '{{ gitlab_external_url_effective }}'; gitlab_rails['gitlab_shell_ssh_port'] = {{ gitlab_ssh_port | int }}" \
+      "$IMAGE"
+  args:
+    executable: /bin/bash
+  register: cicd_gitlab_docker_cli
+  changed_when: >
+    cicd_gitlab_docker_cli.rc == 0 and (
+      (cicd_gitlab_docker_cli.stdout | default('') | trim | length) > 0
+      or (cicd_gitlab_docker_cli.stderr | default('') | trim | length) > 0
+    )
+
+- name: Run GitLab CE container (community.docker)
+  when: not (cicd_use_docker_cli | default(true) | bool)
+  environment:
+    DOCKER_CONFIG: /var/lib/ansible-docker-isolated
+    DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+  community.docker.docker_container:
+    name: gitlab
+    image: "{{ gitlab_image }}"
+    state: started
+    restart_policy: always
+    shm_size: "{{ gitlab_docker_shm_size | default('256m') }}"
+    tls: false
+    validate_certs: false
+    docker_host: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    env:
+      GITLAB_OMNIBUS_CONFIG: "external_url '{{ gitlab_external_url_effective }}'; gitlab_rails['gitlab_shell_ssh_port'] = {{ gitlab_ssh_port | int }}"
+    published_ports:
+      - "{{ gitlab_http_port }}:80"
+      - "{{ gitlab_https_port }}:443"
+      - "{{ gitlab_ssh_port }}:22"
+      - "{{ gitlab_registry_port }}:{{ gitlab_registry_port }}"
+    volumes:
+      - "{{ gitlab_data_dir }}/config:/etc/gitlab"
+      - "{{ gitlab_data_dir }}/logs:/var/log/gitlab"
+      - "{{ gitlab_data_dir }}/data:/var/opt/gitlab"
+
+# Persisted gitlab.rb may omit external_url (older deploys) — SPA then loads blank. Align with gitlab_external_url_effective.
+- name: Stat Omnibus gitlab.rb on host volume
+  ansible.builtin.stat:
+    path: "{{ gitlab_data_dir }}/config/gitlab.rb"
+  register: cicd_gitlab_rb_stat
+
+- name: Wait for Omnibus to create gitlab.rb (first boot only)
+  ansible.builtin.wait_for:
+    path: "{{ gitlab_data_dir }}/config/gitlab.rb"
+    state: present
+    timeout: 900
+  when:
+    - cicd_wait_for_gitlab_config | default(true) | bool
+    - not (cicd_gitlab_rb_stat.stat.exists | default(false))
+
+- name: Stat gitlab.rb before patching external_url
+  ansible.builtin.stat:
+    path: "{{ gitlab_data_dir }}/config/gitlab.rb"
+  register: cicd_gitlab_rb_for_patch
+
+- name: Ensure external_url in mounted gitlab.rb (blank UI fix for existing volumes)
+  ansible.builtin.lineinfile:
+    path: "{{ gitlab_data_dir }}/config/gitlab.rb"
+    regexp: '^external_url\s+'
+    line: "external_url '{{ gitlab_external_url_effective }}'"
+    mode: "0644"
+  register: cicd_gitlab_ext_line
+  when:
+    - cicd_wait_for_gitlab_config | default(true) | bool
+    - cicd_gitlab_rb_for_patch.stat.exists | default(false)
+
+- name: Reconfigure GitLab after external_url change
+  ansible.builtin.command:
+    argv:
+      - docker
+      - exec
+      - gitlab
+      - gitlab-ctl
+      - reconfigure
+  environment:
+    DOCKER_CONFIG: /var/lib/ansible-docker-isolated
+    DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+  when:
+    - not (cicd_gitlab_ext_line.skipped | default(false))
+    - cicd_gitlab_ext_line is changed
+  async: 7200
+  poll: 30
+
+- name: Run SonarQube container (docker CLI)
+  when:
+    - cicd_use_docker_cli | default(true) | bool
+    - run_sonarqube | default(true) | bool
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export DOCKER_HOST="{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    export DOCKER_CONFIG=/var/lib/ansible-docker-isolated
+    NAME="sonarqube"
+    IMAGE="{{ sonarqube_image }}"
+    FMT_NAME='{{ "{{" }}.Names{{ "}}" }}'
+    FMT_RUN='{{ "{{" }}.State.Running{{ "}}" }}'
+    FMT_IMG='{{ "{{" }}.Config.Image{{ "}}" }}'
+    if docker ps -a --format "$FMT_NAME" | grep -qx "$NAME"; then
+      HAVE=$(docker inspect "$NAME" --format "$FMT_IMG" 2>/dev/null || true)
+      SONAR_VOL=0
+      if docker inspect "$NAME" 2>/dev/null | grep -Fq '/opt/sonarqube/data'; then
+        SONAR_VOL=1
+      fi
+      if [ -n "$HAVE" ] && [ "$HAVE" != "$IMAGE" ]; then
+        docker rm -f "$NAME"
+      elif [ "$SONAR_VOL" != "1" ]; then
+        docker rm -f "$NAME"
+      elif docker inspect "$NAME" --format "$FMT_RUN" 2>/dev/null | grep -qx true; then
+        exit 0
+      else
+        docker start "$NAME"
+        exit 0
+      fi
+    fi
+    docker pull "$IMAGE"
+    docker run -d \
+      --name "$NAME" \
+      --restart always \
+      -p {{ sonarqube_port | int }}:9000 \
+      -v "{{ sonarqube_data_dir }}/data:/opt/sonarqube/data" \
+      -v "{{ sonarqube_data_dir }}/logs:/opt/sonarqube/logs" \
+      -v "{{ sonarqube_data_dir }}/extensions:/opt/sonarqube/extensions" \
+      "$IMAGE"
+  args:
+    executable: /bin/bash
+  register: cicd_sonar_docker_cli
+  changed_when: >
+    cicd_sonar_docker_cli.rc == 0 and (
+      (cicd_sonar_docker_cli.stdout | default('') | trim | length) > 0
+      or (cicd_sonar_docker_cli.stderr | default('') | trim | length) > 0
+    )
+
+- name: Run SonarQube container (community.docker)
+  when:
+    - not (cicd_use_docker_cli | default(true) | bool)
+    - run_sonarqube | default(true) | bool
+  environment:
+    DOCKER_CONFIG: /var/lib/ansible-docker-isolated
+    DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+  community.docker.docker_container:
+    name: sonarqube
+    image: "{{ sonarqube_image }}"
+    state: started
+    restart_policy: always
+    tls: false
+    validate_certs: false
+    docker_host: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    published_ports:
+      - "{{ sonarqube_port }}:9000"
+    volumes:
+      - "{{ sonarqube_data_dir }}/data:/opt/sonarqube/data"
+      - "{{ sonarqube_data_dir }}/logs:/opt/sonarqube/logs"
+      - "{{ sonarqube_data_dir }}/extensions:/opt/sonarqube/extensions"

@@ -1,0 +1,23 @@
+---
+# Default variables for PostgreSQL replication role
+postgres_version: "14"
+
+# Primary database host identification
+postgres_primary_host: "db1"
+# If empty, role uses hostvars[postgres_primary_host].ansible_host (aligns with Terraform / inventory).
+postgres_primary_ip: ""
+postgres_replication_wait_timeout: 600
+postgres_replication_primary_tcp_check: true
+postgres_replication_primary_tcp_check_timeout: 120
+
+# Replication user configuration
+postgres_replication_user: "replicator"
+postgres_replication_password: "replica_pass"
+
+# Network and failover settings
+postgres_replication_cidr: "192.168.100.0/24"
+# Listen for remote replication (pg_hba still restricts access). '*' = all interfaces.
+postgres_listen_addresses: "*"
+# Open UFW on primary for 5432 from postgres_replication_cidr (default deny breaks cross-AZ clones).
+postgres_ufw_allow_replication: true
+postgres_trigger_file: "/tmp/failover.trigger"

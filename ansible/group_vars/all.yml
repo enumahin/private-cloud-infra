@@ -1,0 +1,20 @@
+---
+# Global vars for all hosts (multi-AZ lab)
+ansible_user: devops
+timezone: UTC
+
+# Docker: common runs `apt install docker.io` (idempotent) on every play when true. Override: k8s + databases false.
+common_install_docker: true
+
+# devops gets journal + sudo membership (and docker below when engine is installed). Override per group if needed.
+common_devops_supplementary_groups:
+  - adm
+  - sudo
+  - systemd-journal
+
+# Region label for K8s (topology.kubernetes.io/region)
+k8s_region: lab
+
+# Lab: shared root token for observability Vault (-dev) and vault_k8s (VAULT_TOKEN). Override per environment; use
+# ansible-vault for real deployments — do not commit production tokens.
+vault_lab_root_token: "change-me-vault-lab-token"

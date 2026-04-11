@@ -1,0 +1,415 @@
+---
+# Kubernetes packages are not in default Debian repos — use pkgs.k8s.io (see kubernetes.io install-kubeadm)
+- name: Install prerequisites for Kubernetes apt repository
+  ansible.builtin.apt:
+    name:
+      - apt-transport-https
+      - ca-certificates
+      - curl
+      - gnupg
+    state: present
+    update_cache: true
+
+- name: Ensure apt keyrings directory exists
+  ansible.builtin.file:
+    path: /etc/apt/keyrings
+    state: directory
+    mode: "0755"
+
+# When arch= is enabled, use the host's dpkg arch (not ansible_architecture) so it matches apt.
+- name: Get dpkg native architecture for optional Kubernetes apt deb line
+  ansible.builtin.command: dpkg --print-architecture
+  register: k8s_dpkg_arch_cmd
+  changed_when: false
+  when: k8s_apt_include_arch | bool
+
+- name: Set fact — deb arch for pkgs.k8s.io (from dpkg)
+  ansible.builtin.set_fact:
+    k8s_apt_deb_arch: "{{ k8s_dpkg_arch_cmd.stdout | trim }}"
+  when: k8s_apt_include_arch | bool
+
+# Try each minor in k8s_apt_versions_to_try until apt sees kubelet (skip further minors after success).
+# apply: tags always — role-level tags do not always reach included tasks; needed for playbooks/07-ingress.yml --tags ingress.
+- name: Try Kubernetes minor versions until kubelet installs
+  ansible.builtin.include_tasks:
+    file: k8s_apt_try.yml
+    apply:
+      tags:
+        - always
+  loop: "{{ k8s_apt_versions_to_try | unique }}"
+  loop_control:
+    loop_var: k8s_try_version
+    label: "{{ k8s_try_version }}"
+  when: not (k8s_k8s_pkg_install is defined and k8s_k8s_pkg_install is succeeded)
+  tags:
+    - always
+
+- name: Show apt diagnostics when Kubernetes packages are missing
+  ansible.builtin.shell: |
+    set -x
+    apt-cache policy kubelet kubeadm kubectl || true
+    sed -n '1,5p' /etc/apt/sources.list.d/kubernetes.list || true
+    ls -la /etc/apt/keyrings/kubernetes-apt-keyring.gpg || true
+  args:
+    executable: /bin/bash
+  when: not (k8s_k8s_pkg_install is defined and k8s_k8s_pkg_install is succeeded)
+  changed_when: false
+
+- name: Fail with hint when kubelet is still unavailable
+  ansible.builtin.fail:
+    msg: >-
+      No apt candidate for kubelet after trying {{ k8s_apt_versions_to_try | unique | join(', ') }} (see diagnostics).
+      Set k8s_apt_versions_to_try or k8s_apt_version in group_vars/k8s.yml; try k8s_apt_include_arch: false (default);
+      confirm HTTPS to {{ k8s_apt_base_url | default('https://pkgs.k8s.io') }} from the host and that apt is not blocked.
+  when: not (k8s_k8s_pkg_install is defined and k8s_k8s_pkg_install is succeeded)
+
+# Catch false positives: apt register succeeded but kubeadm not on PATH (common under SSH) or not installed.
+- name: Verify kubeadm kubelet kubectl are available on PATH
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export PATH="{{ k8s_standard_path }}:${PATH:-}"
+    for c in kubeadm kubelet kubectl; do
+      command -v "$c" >/dev/null || { echo "missing on PATH: $c (try: apt-get install -y kubeadm kubelet kubectl)" >&2; exit 127; }
+    done
+  args:
+    executable: /bin/bash
+  register: k8s_verify_bins
+  changed_when: false
+  when:
+    - k8s_k8s_pkg_install is defined
+    - k8s_k8s_pkg_install is succeeded
+
+# Without Docker, kubelet still needs a CRI; pkgs.k8s.io kubelet does not always pull in containerd.
+- name: Ensure containerd is installed for kubelet CRI
+  ansible.builtin.apt:
+    name: "{{ k8s_containerd_packages }}"
+    state: present
+    install_recommends: true
+  when:
+    - k8s_k8s_pkg_install is defined
+    - k8s_k8s_pkg_install is succeeded
+
+# Master and workers: kubeadm/kubeadm join both require a running containerd (or other CRI) socket.
+# Do not gate on .skipped (can be wrong); include parent group `k8s` for inventories that only list that.
+- name: Prepare all Kubernetes nodes (CRI, sysctl, kubelet)
+  when:
+    - ('k8s_master' in group_names) or ('k8s_workers' in group_names) or ('k8s' in group_names)
+    - k8s_k8s_pkg_install is defined
+    - k8s_k8s_pkg_install is succeeded
+  tags:
+    - always
+  block:
+    - name: Comment swap entries in /etc/fstab (field 3 == swap; persist swap off across reboots)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        tmp=$(mktemp)
+        awk '/^[[:space:]]*#/ {print; next} NF>=3 && $3=="swap" {print "# kubeadm-disabled: " $0; next} {print}' /etc/fstab > "$tmp"
+        if ! cmp -s "$tmp" /etc/fstab; then
+          cp -a /etc/fstab "/etc/fstab.bak.k8s-ansible-$(date +%s)"
+          mv "$tmp" /etc/fstab
+          echo CHANGED
+        else
+          rm -f "$tmp"
+        fi
+      args:
+        executable: /bin/bash
+      register: k8s_swap_fstab
+      changed_when: "'CHANGED' in (k8s_swap_fstab.stdout | default(''))"
+      when:
+        - k8s_swapoff_before_kubeadm | default(true) | bool
+        - k8s_disable_swap_in_fstab | default(true) | bool
+
+    - name: Turn off swap before kubeadm (required on default kubeadm preflight)
+      ansible.builtin.command: swapoff -a
+      when: k8s_swapoff_before_kubeadm | default(true) | bool
+      failed_when: false
+      changed_when: false
+
+    - name: Load br_netfilter at boot (required for /proc/sys/net/bridge; Flannel checks bridge-nf-call-iptables)
+      ansible.builtin.copy:
+        dest: /etc/modules-load.d/kubernetes-br_netfilter.conf
+        mode: "0644"
+        content: |
+          br_netfilter
+      when: k8s_preflight_net_bridge | default(true) | bool
+
+    - name: Load br_netfilter module now
+      ansible.builtin.command: modprobe br_netfilter
+      when: k8s_preflight_net_bridge | default(true) | bool
+      changed_when: false
+
+    - name: Persist sysctl for Kubernetes bridge and IPv4 forwarding
+      ansible.builtin.copy:
+        dest: /etc/sysctl.d/99-kubernetes-ansible.conf
+        mode: "0644"
+        content: |
+          net.bridge.bridge-nf-call-iptables  = 1
+          net.bridge.bridge-nf-call-ip6tables   = 1
+          net.ipv4.ip_forward                   = 1
+      when: k8s_preflight_net_bridge | default(true) | bool
+
+    - name: Apply sysctl settings from sysctl.d
+      ansible.builtin.command: sysctl --system
+      when: k8s_preflight_net_bridge | default(true) | bool
+      changed_when: false
+      failed_when: false
+
+    - name: Install and start containerd (same as apt install containerd + systemctl)
+      ansible.builtin.include_tasks:
+        file: k8s_containerd_runtime.yml
+        apply:
+          tags:
+            - always
+
+    - name: Enable kubelet unit
+      ansible.builtin.systemd:
+        name: kubelet
+        enabled: true
+      failed_when: false
+
+    - name: Restart kubelet so it reattaches to containerd (pre-init ok if unit flaps)
+      ansible.builtin.systemd:
+        name: kubelet
+        state: restarted
+        daemon_reload: true
+      failed_when: false
+
+# apiserver on the control plane dials kubelet :10250 on each node for kubectl logs, exec, attach, port-forward.
+# UFW default deny on workers must allow that path or port-forward fails with "dial tcp …:10250: i/o timeout".
+- name: Allow kubelet API from control plane on worker nodes (UFW)
+  when: inventory_hostname in (groups['k8s_workers'] | default([]))
+  tags:
+    - always
+  block:
+    - name: Detect UFW on worker
+      ansible.builtin.stat:
+        path: /usr/sbin/ufw
+      register: k8s_worker_ufw_stat
+      changed_when: false
+
+    - name: Allow TCP 10250 from each control plane host to this worker kubelet
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ hostvars[k8s_master_item]['ansible_host'] | default(hostvars[k8s_master_item].inventory_hostname) }}"
+        port: "10250"
+        proto: tcp
+      loop: "{{ groups['k8s_master'] | default([]) }}"
+      loop_control:
+        loop_var: k8s_master_item
+      when:
+        - k8s_ufw_allow_kubelet_from_masters | default(true) | bool
+        - k8s_worker_ufw_stat.stat.exists | bool
+
+# Prefer groups['k8s_master'] — group_names can omit k8s_master on some inventories even when the host is a master.
+- name: Initialize Kubernetes control plane (master only)
+  when: inventory_hostname in (groups['k8s_master'] | default([]))
+  tags:
+    - always
+  block:
+    - name: Detect UFW binary (optional; security_hardening may enable default deny before workers can reach :6443)
+      ansible.builtin.stat:
+        path: /usr/sbin/ufw
+      register: k8s_ufw_stat
+      changed_when: false
+
+    - name: Allow Kubernetes API through UFW on control plane
+      community.general.ufw:
+        rule: allow
+        port: "6443"
+        proto: tcp
+        comment: Kubernetes API
+      when:
+        - k8s_ufw_allow_apiserver | default(true) | bool
+        - k8s_ufw_stat.stat.exists | bool
+
+    - name: Check whether cluster admin kubeconfig already exists
+      ansible.builtin.stat:
+        path: /etc/kubernetes/admin.conf
+      register: k8s_kubeadm_admin_stat
+
+    # Prepare can be skipped (inventory/tags); kubeadm must never run without a live CRI socket.
+    - name: Ensure containerd is up immediately before kubeadm init
+      ansible.builtin.include_tasks:
+        file: k8s_containerd_runtime.yml
+        apply:
+          tags:
+            - always
+      when: not k8s_kubeadm_admin_stat.stat.exists
+
+    - name: Run kubeadm init
+      ansible.builtin.shell: |
+        set -euo pipefail
+        export PATH="{{ k8s_standard_path }}:${PATH:-}"
+        kubeadm init --pod-network-cidr={{ k8s_pod_network_cidr }}{% if k8s_apiserver_advertise_address | default('') | trim | length > 0 %} --apiserver-advertise-address={{ k8s_apiserver_advertise_address | trim }}{% endif %}{% if k8s_apiserver_cert_extra_sans | default([]) | length > 0 %} --apiserver-cert-extra-sans={{ k8s_apiserver_cert_extra_sans | join(',') }}{% endif %}
+      args:
+        executable: /bin/bash
+      when: not k8s_kubeadm_admin_stat.stat.exists
+      register: k8s_kubeadm_init_cmd
+      check_mode: false
+
+# Same playbook run: workers need a token; kubeadm token create avoids empty group_vars k8s_join_token / k8s_ca_cert_hash.
+- name: Publish kubeadm join line for worker play (control plane)
+  when:
+    - inventory_hostname in (groups['k8s_master'] | default([]))
+    - (groups['k8s_workers'] | default([]) | length) > 0
+  tags:
+    - always
+  block:
+    - name: Stat admin kubeconfig before creating join token
+      ansible.builtin.stat:
+        path: /etc/kubernetes/admin.conf
+      register: k8s_join_publish_admin
+
+    - name: Create bootstrap token and print join command
+      ansible.builtin.shell: |
+        set -euo pipefail
+        export PATH="{{ k8s_standard_path }}:${PATH:-}"
+        kubeadm token create --ttl 24h --print-join-command
+      args:
+        executable: /bin/bash
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+      register: k8s_print_join_master
+      changed_when: false
+      when: k8s_join_publish_admin.stat.exists
+
+    - name: Save full kubeadm join line on control-plane host
+      ansible.builtin.set_fact:
+        k8s_kubeadm_join_line: "{{ k8s_print_join_master.stdout | trim }}"
+      when:
+        - k8s_print_join_master is defined
+        - k8s_print_join_master.rc | default(1) | int == 0
+        - (k8s_print_join_master.stdout | default('') | trim | length) > 0
+
+# Pod network: without CNI, workers stay NotReady and cluster workloads (e.g. ingress-nginx admission Jobs) cannot schedule.
+- name: Install Flannel CNI on control plane (before worker join in this playbook)
+  ansible.builtin.include_tasks:
+    file: k8s_flannel_cni.yml
+    apply:
+      tags:
+        - always
+  when:
+    - inventory_hostname == groups['k8s_master'][0]
+    - k8s_install_flannel_cni | default(true) | bool
+  tags:
+    - always
+
+# Workers never get admin.conf (control-plane only). After join, /etc/kubernetes/kubelet.conf exists.
+# Do not rename kubelet.conf to admin.conf — different identity/RBAC; use kubectl on the master or a copied admin kubeconfig.
+# Ref: https://stackoverflow.com/questions/66213199/config-not-found-etc-kubernetes-admin-conf-after-setting-up-kubeadm-worker
+- name: Join Kubernetes cluster (workers only)
+  when: inventory_hostname in (groups['k8s_workers'] | default([]))
+  tags:
+    - always
+  block:
+    - name: Stat whether this worker already joined
+      ansible.builtin.stat:
+        path: /etc/kubernetes/kubelet.conf
+      register: k8s_worker_kubelet_conf
+
+    - name: Ensure containerd before kubeadm join
+      ansible.builtin.include_tasks:
+        file: k8s_containerd_runtime.yml
+        apply:
+          tags:
+            - always
+      when: not k8s_worker_kubelet_conf.stat.exists
+
+    - name: Join cluster using join line from control plane (same playbook; preferred)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        export PATH="{{ k8s_standard_path }}:${PATH:-}"
+        {{ hostvars[groups['k8s_master'][0]]['k8s_kubeadm_join_line'] }}
+      args:
+        executable: /bin/bash
+      when:
+        - not k8s_worker_kubelet_conf.stat.exists
+        - hostvars[groups['k8s_master'][0]]['k8s_kubeadm_join_line'] is defined
+        - (hostvars[groups['k8s_master'][0]]['k8s_kubeadm_join_line'] | default('') | trim | length) > 0
+      register: k8s_join_from_line
+      changed_when: k8s_join_from_line.rc == 0
+
+    - name: Join cluster using inventory token and CA hash (manual / CI)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        export PATH="{{ k8s_standard_path }}:${PATH:-}"
+        kubeadm join {{ k8s_master_host }}:6443 \
+          --token {{ k8s_join_token }} \
+          --discovery-token-ca-cert-hash sha256:{{ k8s_ca_cert_hash }}
+      args:
+        executable: /bin/bash
+      when:
+        - not k8s_worker_kubelet_conf.stat.exists
+        - (hostvars[groups['k8s_master'][0]]['k8s_kubeadm_join_line'] | default('') | trim | length) == 0
+        - (k8s_join_token | default('') | trim | length) > 0
+        - (k8s_ca_cert_hash | default('') | trim | length) > 0
+      register: k8s_join_from_vars
+      changed_when: k8s_join_from_vars.rc == 0
+
+    - name: Fail when worker cannot join (no join line from master and no token/hash in inventory)
+      ansible.builtin.fail:
+        msg: >-
+          Cannot kubeadm join: control plane did not set k8s_kubeadm_join_line (run master play first in the same playbook),
+          and k8s_join_token / k8s_ca_cert_hash are empty in group_vars/k8s.yml.
+          Run the full playbooks/02-k8s.yml (master play then workers), or set token and sha256 hash from
+          `kubeadm token create --print-join-command` on the master.
+      when:
+        - not k8s_worker_kubelet_conf.stat.exists
+        - (hostvars[groups['k8s_master'][0]]['k8s_kubeadm_join_line'] | default('') | trim | length) == 0
+        - (k8s_join_token | default('') | trim | length) == 0
+        - (k8s_ca_cert_hash | default('') | trim | length) == 0
+
+# Zone labels: run on master once. Workers are not registered until the second play (kubeadm join) — skip missing nodes.
+- name: Label all K8s nodes with topology zone (multi-AZ)
+  when: inventory_hostname == groups['k8s_master'][0]
+  tags:
+    - always
+  run_once: true
+  loop: "{{ (groups['k8s_master'] | default([])) + (groups['k8s_workers'] | default([])) }}"
+  vars:
+    _node: "{{ item }}"
+    _az: "{{ hostvars[item].az | default('') }}"
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export KUBECONFIG=/etc/kubernetes/admin.conf
+    export PATH="{{ k8s_standard_path }}:{{ ansible_env.PATH | default('/usr/bin:/bin') }}"
+    node={{ _node | quote }}
+    az={{ _az | quote }}
+    if [ -z "$az" ]; then
+      echo "skip ${node}: no az in inventory"
+      exit 0
+    fi
+    if ! kubectl get node "$node" >/dev/null 2>&1; then
+      echo "skip ${node}: not in cluster yet (run playbooks/02-k8s.yml worker play or re-run after kubeadm join)"
+      exit 0
+    fi
+    kubectl label node "$node" topology.kubernetes.io/zone="$az" topology.kubernetes.io/region={{ k8s_region }} --overwrite
+    echo LABELLED=1
+  args:
+    executable: /bin/bash
+  register: k8s_label_topology
+  changed_when: "'LABELLED=1' in k8s_label_topology.stdout"
+  check_mode: false
+  loop_control:
+    label: "{{ _node }}"
+
+- name: Control plane must have admin kubeconfig after k8s role
+  when: inventory_hostname in (groups['k8s_master'] | default([]))
+  tags:
+    - always
+  block:
+    - name: Stat cluster admin kubeconfig
+      ansible.builtin.stat:
+        path: /etc/kubernetes/admin.conf
+      register: k8s_admin_conf_check
+
+    - name: Fail when kubeadm did not create admin.conf
+      ansible.builtin.fail:
+        msg: >-
+          /etc/kubernetes/admin.conf is missing on {{ inventory_hostname }} (k8s_master).
+          ansible_check_mode={{ ansible_check_mode | default(false) }}.
+          Prior init stat: admin.conf existed={{ ((k8s_kubeadm_admin_stat | default({})).stat | default({})).exists | default('n/a') }}.
+          kubeadm init: skipped={{ (k8s_kubeadm_init_cmd | default({})).skipped | default('n/a') }}, rc={{ (k8s_kubeadm_init_cmd | default({})).rc | default('n/a') }}.
+          If skipped=true but file missing, remove stale /etc/kubernetes or re-run without excluding init tasks.
+          Manual: kubeadm init --pod-network-cidr={{ k8s_pod_network_cidr }}{% if k8s_apiserver_advertise_address | default('') | trim | length > 0 %} --apiserver-advertise-address={{ k8s_apiserver_advertise_address | trim }}{% endif %}; journalctl -u kubelet -n 80 --no-pager.
+      when: not k8s_admin_conf_check.stat.exists

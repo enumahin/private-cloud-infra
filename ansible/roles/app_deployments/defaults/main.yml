@@ -1,0 +1,28 @@
+---
+app_namespace: "apps"
+argocd_namespace: "argocd"
+argocd_release_name: "argocd"
+deploy_argocd: true
+sample_app_enabled: true
+app_kubeconfig: "/etc/kubernetes/admin.conf"
+# Helm default is 5m; Argo CD chart hooks (pre-install / pre-upgrade) often need 20–45m+ on first pull or slow nodes.
+argocd_helm_timeout: "45m"
+# argo-cd chart defaults use timeoutSeconds=1 for repo-server probes; liveness uses GET /healthz?full=true on :8084,
+# which often exceeds 1s on busy workers → liveness kills the container (restart loop). Tune here or set to [] to skip.
+argocd_helm_repo_server_probe_argv:
+  - --set
+  - repoServer.livenessProbe.timeoutSeconds=30
+  - --set
+  - repoServer.readinessProbe.timeoutSeconds=15
+  - --set
+  - repoServer.livenessProbe.failureThreshold=5
+  - --set
+  - repoServer.readinessProbe.failureThreshold=5
+  - --set
+  - repoServer.resources.requests.cpu=100m
+  - --set
+  - repoServer.resources.requests.memory=256Mi
+# Appended after probe argv; duplicate --set keys win (Helm last value).
+argocd_helm_extra_args: []
+# If true, remove a release left in pending-* (interrupted Helm) before deploy — same idea as ingress role.
+argocd_helm_clear_pending_release: true

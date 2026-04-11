@@ -1,0 +1,74 @@
+---
+- name: Ensure Helm is installed
+  ansible.builtin.shell: |
+    set -euo pipefail
+    command -v helm >/dev/null 2>&1 || curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+  args:
+    executable: /bin/bash
+  check_mode: false
+
+- name: Require Kubernetes admin kubeconfig (run kubeadm init / k8s role on this host first)
+  ansible.builtin.stat:
+    path: "{{ ingress_kubeconfig }}"
+  register: ingress_admin_conf
+
+- name: Fail if cluster kubeconfig is missing
+  ansible.builtin.fail:
+    msg: >-
+      {{ ingress_kubeconfig }} not found. Run playbooks/02-k8s.yml (or playbooks/07-ingress.yml, which includes the k8s role)
+      so kubeadm init creates this file, then re-run ingress.
+  when: not ingress_admin_conf.stat.exists
+
+- name: Add ingress-nginx Helm repository
+  ansible.builtin.shell: helm repo add ingress-nginx {{ ingress_chart_repo }} || helm repo update
+  args:
+    executable: /bin/bash
+  check_mode: false
+
+- name: Update Helm repositories
+  ansible.builtin.command:
+    argv:
+      - helm
+      - repo
+      - update
+  check_mode: false
+
+- name: Query Helm release status (detect stuck pending operation)
+  ansible.builtin.command:
+    argv:
+      - helm
+      - status
+      - "{{ ingress_release_name }}"
+      - -n
+      - "{{ ingress_namespace }}"
+      - -o
+      - json
+      - --kubeconfig
+      - "{{ ingress_kubeconfig }}"
+  register: ingress_helm_status_cmd
+  failed_when: false
+  changed_when: false
+
+- name: Uninstall Helm release stuck in pending state (clears "another operation is in progress")
+  ansible.builtin.command:
+    argv:
+      - helm
+      - uninstall
+      - "{{ ingress_release_name }}"
+      - -n
+      - "{{ ingress_namespace }}"
+      - --kubeconfig
+      - "{{ ingress_kubeconfig }}"
+      - --wait
+  when:
+    - ingress_helm_clear_pending_release | default(true) | bool
+    - ingress_helm_status_cmd.rc == 0
+    - (ingress_helm_status_cmd.stdout | default('{}') | from_json).info.status | default('') in ['pending-install', 'pending-upgrade', 'pending-rollback']
+  register: ingress_helm_uninstall_pending
+  changed_when: true
+
+# Helm runs synchronously: no Ansible output until install/hooks finish or --timeout (ingress_helm_timeout) is hit.
+- name: "Deploy ingress-nginx controller (Helm; first install often many minutes; max wait {{ ingress_helm_timeout }})"
+  ansible.builtin.command:
+    argv: "{{ ['helm', 'upgrade', '--install', ingress_release_name, ingress_chart_ref, '--namespace', ingress_namespace, '--create-namespace', '--kubeconfig', ingress_kubeconfig, '--timeout', ingress_helm_timeout] + (ingress_helm_extra_args | default([])) }}"
+  check_mode: false

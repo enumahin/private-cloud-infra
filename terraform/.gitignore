@@ -1,0 +1,10 @@
+terraform.tfvars
+env.local
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+*.tfplan
+
+.env
+terraform-provider-proxmox.log

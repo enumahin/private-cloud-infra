@@ -1,0 +1,6 @@
+---
+- hosts: ci_cd
+  become: true
+  roles:
+    - common
+    - cicd

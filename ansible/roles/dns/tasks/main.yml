@@ -1,0 +1,44 @@
+---
+- name: Install dnsmasq
+  ansible.builtin.apt:
+    name: dnsmasq
+    state: present
+    update_cache: true
+  register: dnsmasq_pkg
+
+- name: Reload systemd after dnsmasq package install
+  ansible.builtin.command: systemctl daemon-reload
+  changed_when: false
+  when: dnsmasq_pkg is succeeded
+
+- name: Configure dnsmasq upstream servers
+  ansible.builtin.copy:
+    dest: /etc/dnsmasq.d/10-upstream.conf
+    mode: "0644"
+    content: |
+      {% for server in dns_upstream_servers %}
+      server={{ server }}
+      {% endfor %}
+
+- name: Configure dnsmasq local lab DNS records
+  ansible.builtin.copy:
+    dest: /etc/dnsmasq.d/20-lab-hosts.conf
+    mode: "0644"
+    content: |
+      domain={{ dns_domain }}
+      local=/{{ dns_domain }}/
+      {% for host in dns_hosts %}
+      address=/{{ host.name }}/{{ host.ip }}
+      {% endfor %}
+  notify: Restart dnsmasq
+
+- name: Enable and start dnsmasq (systemctl; avoids ansible systemd unit lookup issues)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    systemctl daemon-reload
+    systemctl enable --now dnsmasq.service
+  args:
+    executable: /bin/bash
+  register: dnsmasq_start
+  changed_when: "'Created symlink' in (dnsmasq_start.stderr | default('') ~ dnsmasq_start.stdout | default(''))"
+  when: dnsmasq_pkg is succeeded

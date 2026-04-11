@@ -1,0 +1,27 @@
+---
+# Base URL for the Vault HTTP API. Must be reachable (routing + firewall) from every host that runs this role (e.g. k8s-master).
+vault_address: "http://127.0.0.1:8200"
+vault_connect_timeout: 15
+# HashiCorp apt suite (jammy, noble, bookworm, …). Leave empty to use Ansible facts or /etc/os-release.
+vault_hashicorp_apt_suite: ""
+# Signing key for apt.releases.hashicorp.com (override only if you mirror the key).
+vault_hashicorp_gpg_url: "https://apt.releases.hashicorp.com/gpg"
+# Staged key file (role runs as root). Avoid /tmp — leftover files from other users cause curl (23) "Failure writing output to destination".
+vault_hashicorp_gpg_download_path: "/root/hashicorp-apt-gpg.asc"
+
+# If true, deb line uses arch= from `dpkg --print-architecture`. Default false matches HashiCorp docs and avoids empty apt candidates on some hosts.
+vault_hashicorp_apt_include_arch: false
+
+# When install still fails on Ubuntu, retry HashiCorp apt with this suite (e.g. noble repo lag).
+vault_hashicorp_apt_jammy_fallback: true
+
+vault_kubeconfig: "/etc/kubernetes/admin.conf"
+# PEM for the Kubernetes API (used by vault write auth/kubernetes/config). Off-cluster Vault cannot use in-pod /var/run/secrets/.../ca.crt.
+vault_kubernetes_ca_cert_path: "/etc/kubernetes/pki/ca.crt"
+vault_auth_path: "kubernetes"
+vault_role_name: "app-secrets"
+vault_service_account: "default"
+vault_namespace: "default"
+
+# Token for Vault CLI/API writes (enable auth, write auth/kubernetes/config). Defaults to vault_lab_root_token; override with a privileged token if Vault is not observability -dev.
+vault_token: "{{ vault_lab_root_token | default('change-me-vault-lab-token') }}"

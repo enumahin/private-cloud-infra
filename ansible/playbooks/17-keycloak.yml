@@ -1,0 +1,9 @@
+---
+# Keycloak (Bitnami Helm chart) in namespace keycloak. Requires cluster + Helm (same pattern as ingress/logging).
+# Optional ingress: set keycloak_ingress_enabled + keycloak_ingress_hostname in group_vars and run 07-ingress.yml first.
+- hosts: k8s_master
+  become: true
+  roles:
+    - { role: common, tags: ['always'] }
+    - { role: k8s, tags: ['always'] }
+    - { role: keycloak, tags: ['keycloak'] }

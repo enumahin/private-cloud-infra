@@ -1,0 +1,3 @@
+---
+loki_namespace: "logging"
+loki_release_name: "loki"

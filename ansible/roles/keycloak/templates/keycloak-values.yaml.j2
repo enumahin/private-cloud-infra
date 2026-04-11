@@ -1,0 +1,27 @@
+auth:
+  adminUser: {{ keycloak_admin_user | to_json }}
+  adminPassword: {{ keycloak_admin_password | to_json }}
+
+postgresql:
+  enabled: true
+  auth:
+    postgresPassword: {{ keycloak_postgres_admin_password | to_json }}
+    username: bn_keycloak
+    password: {{ keycloak_postgres_password | to_json }}
+    database: bitnami_keycloak
+
+service:
+  type: ClusterIP
+
+{% if keycloak_ingress_enabled | bool %}
+proxyHeaders: xforwarded
+ingress:
+  enabled: true
+  hostname: {{ keycloak_ingress_hostname | to_json }}
+  ingressClassName: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-buffer-size: "16k"
+{% else %}
+ingress:
+  enabled: false
+{% endif %}

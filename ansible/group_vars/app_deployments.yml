@@ -1,0 +1,4 @@
+---
+deploy_argocd: true
+sample_app_enabled: true
+app_namespace: "apps"

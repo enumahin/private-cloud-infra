@@ -1,0 +1,5 @@
+---
+- hosts: ci_cd
+  become: true
+  roles:
+    - openstack_integration

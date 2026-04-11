@@ -1,0 +1,10 @@
+---
+dns_domain: "lab.local"
+dns_listen_address: "0.0.0.0"
+dns_upstream_servers:
+  - "1.1.1.1"
+  - "8.8.8.8"
+dns_hosts:
+  - { name: "gitlab.lab.local", ip: "192.168.10.20" }
+  - { name: "grafana.lab.local", ip: "192.168.11.30" }
+  - { name: "api.lab.local", ip: "192.168.10.10" }

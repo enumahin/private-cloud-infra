@@ -1,0 +1,15 @@
+---
+backup_root_dir: "/srv/backups"
+backup_retention_days: 7
+backup_postgres_enabled: true
+backup_gitlab_enabled: true
+backup_sonarqube_enabled: true
+backup_vault_enabled: true
+backup_schedule_cron: "0 2 * * *"
+
+# Same pattern as role security_hardening: run dpkg --configure -a and apt-get -f install before apt installs.
+backups_apt_fix_broken: true
+
+# Defaults to the same flag as security_hardening so group_vars can set security_repair_mixed_python310 once.
+# Override with backups_repair_mixed_python310: true/false in inventory if needed.
+backups_repair_mixed_python310: "{{ security_repair_mixed_python310 | default(false) }}"

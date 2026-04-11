@@ -1,0 +1,59 @@
+---
+# Used by manual kubeadm join fallback; override in group_vars/k8s.yml to match k8s-master ansible_host / Terraform.
+k8s_master_host: "192.168.10.10"
+k8s_join_token: ""
+k8s_ca_cert_hash: ""
+
+# If set (non-empty), passed to kubeadm init so the API is not bound to the wrong NIC on multi-homed nodes.
+# group_vars/k8s.yml sets this from k8s-master ansible_host — must be reachable on TCP 6443 from every worker.
+k8s_apiserver_advertise_address: ""
+# Optional extra SANs for apiserver TLS (e.g. DNS or secondary IPs).
+k8s_apiserver_cert_extra_sans: []
+
+# When UFW is installed (e.g. after security_hardening), allow kube-apiserver from workers; default deny would block 6443.
+k8s_ufw_allow_apiserver: true
+# Workers: allow kubelet :10250 from each k8s_master (apiserver→kubelet for kubectl logs/exec/port-forward).
+k8s_ufw_allow_kubelet_from_masters: true
+
+# Kubernetes apt repo (pkgs.k8s.io) — must match a supported minor (see kubernetes.io "Installing kubeadm").
+k8s_apt_version: "v1.33"
+
+# Tried in order until kubelet installs; override in group_vars/k8s.yml if you must pin one minor.
+k8s_apt_versions_to_try:
+  - "{{ k8s_apt_version }}"
+  - "v1.32"
+  - "v1.31"
+  - "v1.30"
+
+# Official docs use deb [signed-by=…] without arch=. Enable only if you need arch= on multiarch hosts.
+k8s_apt_include_arch: false
+
+# Official alias if pkgs.k8s.io is blocked: https://pkgs.kubernetes.io (same paths).
+k8s_apt_base_url: "https://pkgs.k8s.io"
+
+# Non-interactive Ansible sessions often have a minimal PATH (no /usr/sbin); kubeadm must be found.
+k8s_standard_path: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+# kubeadm/kubelet require swap off; set false only if you manage swap elsewhere.
+k8s_swapoff_before_kubeadm: true
+# Comment /etc/fstab swap lines so swap stays off after reboot (otherwise kubelet crash-loops).
+k8s_disable_swap_in_fstab: true
+
+# Match kubeadm/containerd docs: br_netfilter + bridge sysctl + ip_forward.
+# Flannel/CNI requires br_netfilter or /proc/sys/net/bridge/* is missing and kube-flannel CrashLoops.
+# Set false only on hosts where the module cannot load (some LXCs).
+k8s_preflight_net_bridge: true
+
+# containerd must use systemd cgroup driver for kubelet on Debian/Ubuntu + kubeadm (disable only if you manage config elsewhere).
+k8s_containerd_systemd_cgroup: true
+
+# Distro CRI (kubelet from pkgs.k8s.io does not always install containerd when Docker is off). Master + workers need this.
+# `containerd` pulls `runc` on Debian/Ubuntu; override if your mirror splits packages.
+k8s_containerd_packages:
+  - containerd
+
+k8s_containerd_socket_wait_seconds: 120
+
+# Install Flannel after kubeadm so nodes become Ready (default pod CIDR 10.244.0.0/16 must match k8s_pod_network_cidr). Set false if you apply Calico/Cilium/etc. yourself.
+k8s_install_flannel_cni: true
+k8s_flannel_manifest_url: "https://github.com/flannel-io/flannel/releases/latest/download/kube-flannel.yml"

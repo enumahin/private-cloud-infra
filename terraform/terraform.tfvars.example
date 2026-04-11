@@ -1,0 +1,48 @@
+# Copy to terraform.tfvars and fill in; do not commit terraform.tfvars
+# Auth: use EITHER API token OR password (token recommended).
+
+target_node = "pve"   # your Proxmox node name (e.g. pve)
+pm_api_url  = "https://192.168.0.108:8006/api2/json"
+pm_tls_insecure = true
+
+# Option 1 — API token (recommended; create in Proxmox: Datacenter → Permissions → API Tokens)
+# Token ID must be in the form "user@realm!tokenid" (e.g. root@pam!terraform)
+# pm_api_token_id     = "root@pam!terraform"
+# pm_api_token_secret = "YOUR_TOKEN_SECRET"
+
+# Option 2 — Password
+pm_user     = "root@pam"
+pm_password = "YOUR_PROXMOX_PASSWORD"
+
+# lxc_password = "YOUR_LXC_ROOT_PASSWORD"   # optional; default "changeme"
+
+# --- Network: single bridge (vmbr0) or multi-AZ (vmbr10/11/12) ---
+# Variable defaults in variables.tf are for use_az_bridges=true (192.168.10/11/12.x).
+# Multi-AZ with three bridges (create vmbr10, vmbr11, vmbr12 in Proxmox first):
+use_multi_az   = true
+use_az_bridges = true
+# IP defaults already match AZs (see variables.tf); override only if needed.
+
+# Single bridge (all on vmbr0, 192.168.0.x): set use_az_bridges = false and override IPs:
+# use_multi_az   = false
+# use_az_bridges = false
+# k8s_master_ip  = "192.168.0.81/24"
+# k8s_worker1_ip = "192.168.0.82/24"
+# k8s_worker2_ip = "192.168.0.83/24"
+# ci_cd_ip       = "192.168.0.84/24"
+# obs_ip         = "192.168.0.85/24"
+# db1_ip         = "192.168.0.86/24"
+# db2_ip         = "192.168.0.87/24"
+# db3_ip         = "192.168.0.88/24"
+
+# VM creation: default is from ISO (avoids provider clone hang). Ensure the ISO exists on Proxmox (Datacenter → storage → local → ISO images).
+# vm_storage  = "local-lvm"   # Storage for VM disks (default)
+# vm_cpu_type = "x86-64-v2-AES"   # CPU type (matches Proxmox UI CPU → Type)
+
+# To use full clone from template instead of ISO (template VMID 106 on node pve):
+# vm_use_clone = true
+# vm_template  = "106"
+
+# If apply hangs, create will fail after these timeouts (default 10m VM, 5m LXC). Use shorter to fail faster:
+# vm_create_timeout = "3m"
+# lxc_create_timeout = "2m"

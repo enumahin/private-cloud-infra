@@ -1,0 +1,3 @@
+---
+gitlab_registry_external_url: "http://registry.lab.local:5050"
+gitlab_registry_port: 5050

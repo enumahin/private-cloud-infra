@@ -1,0 +1,14 @@
+---
+ingress_controller: "nginx"
+ingress_namespace: "ingress-nginx"
+ingress_chart_repo: "https://kubernetes.github.io/ingress-nginx"
+ingress_chart_ref: "ingress-nginx/ingress-nginx"
+ingress_release_name: "ingress-nginx"
+ingress_kubeconfig: "/etc/kubernetes/admin.conf"
+# Helm default is 5m; ingress-nginx pre-install (admission webhook Job) often needs 20–45m+ on first pull / slow nodes.
+ingress_helm_timeout: "45m"
+# Lab-only if hooks never finish: [--set, controller.admissionWebhooks.enabled=false]
+ingress_helm_extra_args: []
+
+# If true, remove a release left in pending-install|pending-upgrade|pending-rollback (e.g. interrupted Helm) before deploy.
+ingress_helm_clear_pending_release: true

@@ -1,0 +1,29 @@
+---
+# CI/CD VM (GitLab, runner, SonarQube) - az1
+# Docker: common_install_docker from all.yml. On Proxmox LXC use a privileged CT if the daemon cannot start.
+
+# UFW + Docker: allow forwarded traffic to published container ports (otherwise only localhost can reach GitLab).
+security_ufw_allow_forward_for_docker: true
+
+# UFW (security_hardening): default deny + OpenSSH only unless you list ports here. GitLab/Sonar/registry need 80/443/5050/9000 (2222 git SSH).
+security_open_ports:
+  - 22
+  - 80
+  - 443
+  - 2222
+  - 5050
+  - 9000
+
+gitlab_image: "gitlab/gitlab-ce:latest"
+gitlab_http_port: 80
+gitlab_https_port: 443
+gitlab_ssh_port: 2222
+gitlab_registry_port: 5050
+# Uncomment and set to the exact URL you use in the browser if auto http://<VM IP> is wrong (DNS, HTTPS, or nonstandard port).
+# gitlab_external_url: "http://192.168.11.83"
+
+gitlab_data_dir: "/srv/gitlab"
+
+sonarqube_image: "sonarqube:community"
+sonarqube_port: 9000
+sonarqube_data_dir: "/srv/sonarqube"

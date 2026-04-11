@@ -1,0 +1,18 @@
+---
+# Kubernetes: k8s_master + k8s_workers (inventory group `k8s` includes both).
+# UFW on workers: allow kubelet :10250 from control plane(s) (kubectl port-forward/logs/exec). See k8s role + security_hardening.
+k8s_ufw_allow_kubelet_from_masters: true
+# Kubelet uses containerd — do not install docker.io / wait for docker.sock on cluster nodes.
+common_install_docker: false
+
+# Align API address + manual join IP with inventory/Terraform (avoid kubeadm picking another NIC, e.g. 192.168.11.x vs 10.x).
+k8s_master_host: "{{ hostvars[groups['k8s_master'][0]]['ansible_host'] }}"
+k8s_apiserver_advertise_address: "{{ hostvars[groups['k8s_master'][0]]['ansible_host'] }}"
+
+# Each node gets topology.kubernetes.io/zone from inventory (az1, az2)
+# Optional if apt cannot see kubelet: k8s_apt_versions_to_try: ["v1.32"]  OR  k8s_apt_include_arch: true
+# Optional mirror: k8s_apt_base_url: "https://pkgs.kubernetes.io"
+k8s_pod_network_cidr: "10.244.0.0/16"
+# Flannel manifest matches 10.244.0.0/16; if you change k8s_pod_network_cidr, set k8s_install_flannel_cni: false and install a matching CNI manually.
+k8s_install_flannel_cni: true
+kubeadm_token_ttl: "24h"

@@ -1,0 +1,168 @@
+---
+- name: Install PostgreSQL
+  ansible.builtin.apt:
+    name: "postgresql-{{ postgres_version }}"
+    state: present
+
+- name: Ensure PostgreSQL is running
+  ansible.builtin.systemd:
+    name: postgresql
+    state: started
+    enabled: true
+
+# Prefer explicit postgres_primary_ip; else db1's ansible_host (avoids stale static IP vs Terraform).
+- name: Fail when primary host is missing from inventory
+  ansible.builtin.fail:
+    msg: >-
+      postgres_primary_host={{ postgres_primary_host }} is not in Ansible inventory hostvars.
+      Fix inventory / Terraform outputs so the primary DB host exists.
+  when: postgres_primary_host not in hostvars
+
+- name: Resolve PostgreSQL primary IP for replication
+  ansible.builtin.set_fact:
+    postgres_primary_ip_resolved: "{{ _p_ip }}"
+  vars:
+    _p_explicit: "{{ postgres_primary_ip | default('', true) | trim }}"
+    _p_from_host: "{{ hostvars[postgres_primary_host].ansible_host | default('', true) | trim }}"
+    _p_ip: "{{ (_p_explicit | length > 0) | ternary(_p_explicit, _p_from_host) }}"
+
+- name: Fail when primary IP cannot be resolved
+  ansible.builtin.fail:
+    msg: >-
+      postgres_primary_ip is empty and host {{ postgres_primary_host }} has no ansible_host.
+      Set postgres_primary_ip in group_vars/databases.yml or fix inventory for {{ postgres_primary_host }}.
+  when: postgres_primary_ip_resolved | default('') | trim | length == 0
+
+- name: Configure primary for replication
+  when: inventory_hostname == postgres_primary_host
+  block:
+    # postgresql_user + become_user: postgres breaks Peer auth on many hosts; use psql via sudo.
+    - name: Create replication role on primary
+      ansible.builtin.command:
+        argv:
+          - sudo
+          - -u
+          - postgres
+          - psql
+          - -v
+          - ON_ERROR_STOP=1
+          - -c
+          - "CREATE ROLE {{ postgres_replication_user }} WITH LOGIN REPLICATION PASSWORD '{{ postgres_replication_password }}';"
+      register: postgres_rep_create
+      changed_when: postgres_rep_create.rc == 0
+      failed_when: >
+        postgres_rep_create.rc != 0 and
+        ('already exists' not in (postgres_rep_create.stderr | default('') ~ postgres_rep_create.stdout | default('')))
+
+    - name: Ensure replication password and REPLICATION attribute (role already exists)
+      ansible.builtin.command:
+        argv:
+          - sudo
+          - -u
+          - postgres
+          - psql
+          - -v
+          - ON_ERROR_STOP=1
+          - -c
+          - "ALTER ROLE {{ postgres_replication_user }} WITH LOGIN REPLICATION PASSWORD '{{ postgres_replication_password }}';"
+      when:
+        - postgres_rep_create.rc != 0
+        - "'already exists' in (postgres_rep_create.stderr | default('') ~ postgres_rep_create.stdout | default(''))"
+      changed_when: true
+
+    # conf.d is processed after main postgresql.conf; overrides packaged listen_addresses = localhost.
+    - name: Ensure PostgreSQL conf.d exists
+      ansible.builtin.file:
+        path: "/etc/postgresql/{{ postgres_version }}/main/conf.d"
+        state: directory
+        mode: "0755"
+
+    - name: Ensure PostgreSQL listens for TCP replication (primary, conf.d)
+      ansible.builtin.copy:
+        dest: "/etc/postgresql/{{ postgres_version }}/main/conf.d/99-ansible-replication-listen.conf"
+        mode: "0644"
+        content: |
+          # Managed by Ansible — postgres_replication
+          listen_addresses = '{{ postgres_listen_addresses }}'
+      register: postgres_conf_listen_dropin
+
+    - name: Allow replication connections in pg_hba.conf
+      ansible.builtin.lineinfile:
+        path: /etc/postgresql/{{ postgres_version }}/main/pg_hba.conf
+        line: "host replication {{ postgres_replication_user }} {{ postgres_replication_cidr }} md5"
+        state: present
+      register: pg_hba_replication
+
+    - name: Restart PostgreSQL on primary after listen drop-in change
+      ansible.builtin.systemd:
+        name: postgresql
+        state: restarted
+      when: postgres_conf_listen_dropin.changed | default(false)
+
+    - name: Reload PostgreSQL on primary after pg_hba-only change
+      ansible.builtin.command: pg_ctlcluster {{ postgres_version }} main reload
+      when:
+        - pg_hba_replication.changed | default(false)
+        - not (postgres_conf_listen_dropin.changed | default(false))
+      changed_when: true
+
+    - name: Allow PostgreSQL from replication CIDR on primary (UFW)
+      community.general.ufw:
+        rule: allow
+        port: "5432"
+        proto: tcp
+        from_ip: "{{ postgres_replication_cidr }}"
+      when: postgres_ufw_allow_replication | default(true) | bool
+
+    - name: Verify primary accepts TCP on resolved IP (fail fast before replicas time out)
+      ansible.builtin.wait_for:
+        host: "{{ postgres_primary_ip_resolved }}"
+        port: 5432
+        delay: 2
+        timeout: "{{ postgres_replication_primary_tcp_check_timeout | default(120) | int }}"
+      when: postgres_replication_primary_tcp_check | default(true) | bool
+
+- name: Configure replicas
+  when: inventory_hostname != postgres_primary_host
+  block:
+    - name: Stop PostgreSQL to setup standby
+      ansible.builtin.systemd:
+        name: postgresql
+        state: stopped
+
+    - name: Clean old PostgreSQL data directory
+      ansible.builtin.file:
+        path: /var/lib/postgresql/{{ postgres_version }}/main
+        state: absent
+
+    # become_user postgres avoids sudo -E leaving HOME=/home/devops (permission denied for cwd).
+    - name: Wait for primary PostgreSQL (TCP)
+      ansible.builtin.wait_for:
+        host: "{{ postgres_primary_ip_resolved }}"
+        port: 5432
+        timeout: "{{ postgres_replication_wait_timeout | default(600) | int }}"
+        delay: 3
+
+    - name: Clone primary via pg_basebackup
+      ansible.builtin.command:
+        argv:
+          - pg_basebackup
+          - -h
+          - "{{ postgres_primary_ip_resolved }}"
+          - -D
+          - "/var/lib/postgresql/{{ postgres_version }}/main"
+          - -U
+          - "{{ postgres_replication_user }}"
+          - -v
+          - -P
+          - --wal-method=stream
+          - -R
+      become: true
+      become_user: postgres
+      environment:
+        PGPASSWORD: "{{ postgres_replication_password }}"
+
+    - name: Start PostgreSQL
+      ansible.builtin.systemd:
+        name: postgresql
+        state: started

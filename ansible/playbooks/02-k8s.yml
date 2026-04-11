@@ -1,0 +1,12 @@
+---
+- hosts: k8s_master
+  become: true
+  roles:
+    - common
+    - k8s
+
+- hosts: k8s_workers
+  become: true
+  roles:
+    - common
+    - k8s

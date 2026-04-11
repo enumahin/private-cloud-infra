@@ -1,0 +1,310 @@
+---
+- name: Update apt cache
+  ansible.builtin.apt:
+    update_cache: true
+
+- name: Complete any interrupted dpkg configuration
+  ansible.builtin.command: dpkg --configure -a
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  register: dpkg_configure
+  changed_when: "'Setting up' in ((dpkg_configure.stdout | default('')) ~ (dpkg_configure.stderr | default('')))"
+  failed_when: false
+  when: security_apt_fix_broken | bool
+
+- name: Fix broken apt/dpkg state
+  ansible.builtin.command: apt-get -y -f install
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  register: apt_fix_broken
+  changed_when: "'Setting up' in apt_fix_broken.stdout or 'Unpacking' in apt_fix_broken.stdout"
+  failed_when: apt_fix_broken.rc != 0
+  when: security_apt_fix_broken | bool
+
+- name: Align Python 3.10 packages on Ubuntu 22.04 (optional mixed-version recovery)
+  ansible.builtin.apt:
+    name:
+      - python3.10-minimal
+      - libpython3.10-stdlib
+      - python3.10
+    state: latest
+    update_cache: false
+  when:
+    - security_repair_mixed_python310 | bool
+    - ansible_distribution == 'Ubuntu'
+    - ansible_distribution_version == '22.04'
+
+- name: Fix apt again after Python alignment
+  ansible.builtin.command: apt-get -y -f install
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  register: apt_fix_after_py
+  changed_when: "'Setting up' in apt_fix_after_py.stdout or 'Unpacking' in apt_fix_after_py.stdout"
+  failed_when: apt_fix_after_py.rc != 0
+  when:
+    - security_repair_mixed_python310 | bool
+    - ansible_distribution == 'Ubuntu'
+    - ansible_distribution_version == '22.04'
+
+- name: Install base hardening packages (ufw, fail2ban)
+  ansible.builtin.apt:
+    name: "{{ security_hardening_packages_base }}"
+    state: present
+    install_recommends: true
+
+- name: Complete dpkg configuration after base hardening packages (fail2ban postinst / unit files)
+  ansible.builtin.command: dpkg --configure -a
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  register: dpkg_configure_harden_base
+  changed_when: "'Setting up' in ((dpkg_configure_harden_base.stdout | default('')) ~ (dpkg_configure_harden_base.stderr | default('')))"
+  failed_when: false
+
+# Debian/Ubuntu: default sshd jail expects /var/log/auth.log; on Debian 12 journal-only setups fail2ban exits with
+# "Have not found any log file for sshd jail". Fix: systemd backend + python3-systemd (see https://superuser.com/q/1830245).
+- name: Debian family — point sshd jail at systemd journal
+  ansible.builtin.lineinfile:
+    path: /etc/fail2ban/paths-debian.conf
+    regexp: '^sshd_backend\s*='
+    line: sshd_backend = systemd
+  when: ansible_os_family == 'Debian'
+  notify: Restart fail2ban
+
+- name: Install auditd (separate transaction so base hardening can succeed if audit deps conflict)
+  ansible.builtin.apt:
+    name: "{{ security_hardening_packages_audit }}"
+    state: present
+    install_recommends: true
+  when:
+    - security_hardening_packages_audit | length > 0
+    - not (security_hardening_auditd_skip_containers | bool and (ansible_virtualization_type | default('') | lower in ['lxc', 'openvz']))
+
+- name: Configure SSH root login policy
+  lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: "^#?PermitRootLogin"
+    line: "PermitRootLogin {{ ssh_permit_root_login }}"
+  notify: Restart ssh
+
+- name: Configure SSH password auth policy
+  lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: "^#?PasswordAuthentication"
+    line: "PasswordAuthentication {{ ssh_password_authentication }}"
+  notify: Restart ssh
+
+- name: Allow OpenSSH in UFW
+  ufw:
+    rule: allow
+    name: OpenSSH
+
+# security_open_ports is in role defaults ([22]) but must be applied explicitly — otherwise only SSH is allowed
+# and services like GitLab (80/443) or SonarQube (9000) are unreachable from other hosts (e.g. Proxmox → ci-cd).
+- name: Allow extra TCP ports in UFW (see security_open_ports in group_vars / role defaults)
+  community.general.ufw:
+    rule: allow
+    port: "{{ item | string }}"
+    proto: tcp
+  loop: "{{ security_open_ports | default([22]) | unique }}"
+  when: (security_open_ports | default([22]) | length) > 0
+
+# Kubernetes: apiserver reaches kubelet :10250 on workers for kubectl logs/exec/port-forward (UFW must allow from control plane).
+- name: Kubernetes workers — allow kubelet TCP 10250 from control plane host(s)
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ hostvars[item]['ansible_host'] | default(hostvars[item].inventory_hostname) }}"
+    port: "10250"
+    proto: tcp
+  loop: "{{ groups['k8s_master'] | default([]) }}"
+  when:
+    - inventory_hostname in (groups['k8s_workers'] | default([]))
+    - k8s_ufw_allow_kubelet_from_masters | default(true) | bool
+    - (groups['k8s_master'] | default([]) | length) > 0
+
+# Without this, UFW often blocks forwarded traffic to Docker bridge (published ports); ufw allow 80/tcp is not enough.
+- name: UFW — set DEFAULT_FORWARD_POLICY=ACCEPT for Docker published ports (remote → container)
+  ansible.builtin.lineinfile:
+    path: /etc/default/ufw
+    regexp: '^#?DEFAULT_FORWARD_POLICY='
+    line: 'DEFAULT_FORWARD_POLICY="ACCEPT"'
+    mode: "0644"
+  register: security_ufw_forward_patch
+  when: security_ufw_allow_forward_for_docker | default(false) | bool
+
+- name: Reload UFW after forward policy change
+  ansible.builtin.command: ufw reload
+  when:
+    - security_ufw_allow_forward_for_docker | default(false) | bool
+    - security_ufw_forward_patch is changed
+
+- name: Enable UFW default deny incoming
+  ufw:
+    state: enabled
+    policy: deny
+    direction: incoming
+
+# ansible.builtin.service/systemd modules query units in a way that often returns
+# "Could not find the requested service fail2ban: host" right after apt installs the unit.
+# Use stat on known paths (find can miss symlinks depending on file_type / Ansible version).
+- name: Check common paths for fail2ban systemd unit
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    follow: true
+  loop:
+    - /lib/systemd/system/fail2ban.service
+    - /usr/lib/systemd/system/fail2ban.service
+    - /etc/systemd/system/fail2ban.service
+    - /usr/local/lib/systemd/system/fail2ban.service
+  register: fail2ban_unit_stat
+
+- name: Set fact fail2ban unit file exists
+  ansible.builtin.set_fact:
+    fail2ban_unit_found: "{{ fail2ban_unit_stat.results | map(attribute='stat.exists') | select('equalto', true) | list | length > 0 }}"
+
+- name: Check for SysV fail2ban init script
+  ansible.builtin.stat:
+    path: /etc/init.d/fail2ban
+  register: fail2ban_init
+
+# dpkg-query ${Status} alone can disagree with on-disk files; dpkg -s is the usual truth for "configured".
+- name: Check whether fail2ban package is installed
+  ansible.builtin.command: dpkg -s fail2ban
+  register: fail2ban_dpkg
+  changed_when: false
+  failed_when: false
+
+- name: Set fact — fail2ban is installed and fully configured
+  ansible.builtin.set_fact:
+    fail2ban_dpkg_usable: >-
+      {{
+        (fail2ban_dpkg.rc | default(1) | int) == 0
+        and (
+          'Status: install ok installed' in (fail2ban_dpkg.stdout | default(''))
+          or 'Status: hold ok installed' in (fail2ban_dpkg.stdout | default(''))
+        )
+      }}
+
+- name: Fallback — fail2ban unit exists if systemd knows the unit (FragmentPath, before recovery)
+  ansible.builtin.command: systemctl show -p FragmentPath --value fail2ban.service
+  register: fail2ban_fragmentpath
+  changed_when: false
+  failed_when: false
+  when: not fail2ban_unit_found | bool
+
+- name: Merge systemd FragmentPath into fail2ban_unit_found (before recovery)
+  ansible.builtin.set_fact:
+    fail2ban_unit_found: true
+  when:
+    - not fail2ban_unit_found | bool
+    - (fail2ban_fragmentpath.stdout | default('') | trim | length) > 0
+    - fail2ban_fragmentpath.rc | default(1) | int == 0
+
+# Run whenever neither a unit nor SysV init is present — even if dpkg status parsing was wrong or files are missing.
+- name: Recover fail2ban (apt-get + dpkg configure) when unit/init are missing
+  when:
+    - not fail2ban_unit_found | bool
+    - not (fail2ban_init.stat.exists | default(false))
+  block:
+    - name: Install or reconfigure fail2ban explicitly
+      ansible.builtin.shell: |
+        set -euo pipefail
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get update
+        apt-get -y -f install
+        apt-get install -y fail2ban python3-systemd
+        dpkg --configure -a
+        systemctl daemon-reload
+      args:
+        executable: /bin/bash
+      register: fail2ban_recover
+      changed_when: true
+      failed_when: false
+
+    - name: Re-check fail2ban systemd unit paths after recovery
+      ansible.builtin.stat:
+        path: "{{ item }}"
+        follow: true
+      loop:
+        - /lib/systemd/system/fail2ban.service
+        - /usr/lib/systemd/system/fail2ban.service
+        - /etc/systemd/system/fail2ban.service
+        - /usr/local/lib/systemd/system/fail2ban.service
+      register: fail2ban_unit_stat
+
+    - name: Re-check SysV fail2ban init script after recovery
+      ansible.builtin.stat:
+        path: /etc/init.d/fail2ban
+      register: fail2ban_init
+
+    - name: Re-check fail2ban dpkg status after recovery
+      ansible.builtin.command: dpkg -s fail2ban
+      register: fail2ban_dpkg
+      changed_when: false
+      failed_when: false
+
+    - name: Recompute fail2ban unit found after recovery
+      ansible.builtin.set_fact:
+        fail2ban_unit_found: "{{ fail2ban_unit_stat.results | map(attribute='stat.exists') | select('equalto', true) | list | length > 0 }}"
+
+    - name: Recompute fail2ban dpkg usable after recovery
+      ansible.builtin.set_fact:
+        fail2ban_dpkg_usable: >-
+          {{
+            (fail2ban_dpkg.rc | default(1) | int) == 0
+            and (
+              'Status: install ok installed' in (fail2ban_dpkg.stdout | default(''))
+              or 'Status: hold ok installed' in (fail2ban_dpkg.stdout | default(''))
+            )
+          }}
+
+- name: Fallback — fail2ban unit via FragmentPath after recovery
+  ansible.builtin.command: systemctl show -p FragmentPath --value fail2ban.service
+  register: fail2ban_fragmentpath_after
+  changed_when: false
+  failed_when: false
+  when: not fail2ban_unit_found | bool
+
+- name: Merge FragmentPath after recovery into fail2ban_unit_found
+  ansible.builtin.set_fact:
+    fail2ban_unit_found: true
+  when:
+    - not fail2ban_unit_found | bool
+    - (fail2ban_fragmentpath_after.stdout | default('') | trim | length) > 0
+    - fail2ban_fragmentpath_after.rc | default(1) | int == 0
+
+- name: Fail if fail2ban has no unit/init script after recovery
+  ansible.builtin.fail:
+    msg: >-
+      fail2ban has no systemd unit or SysV init script after install/reinstall.
+      On the host: apt-get update; apt-get -y -f install; apt-get install -y --reinstall fail2ban; dpkg --configure -a; systemctl daemon-reload
+  when:
+    - not fail2ban_unit_found | bool
+    - not (fail2ban_init.stat.exists | default(false))
+
+- name: Enable and start fail2ban (systemctl, not ansible service module)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    systemctl daemon-reload
+    systemctl enable --now fail2ban.service
+  args:
+    executable: /bin/bash
+  register: fail2ban_start
+  changed_when: "'Created symlink' in (fail2ban_start.stderr | default('') + fail2ban_start.stdout | default(''))"
+  when: fail2ban_unit_found | bool or (fail2ban_dpkg_usable | bool)
+
+- name: Start fail2ban via SysV helper (no systemd unit, package not in dpkg, init script only)
+  ansible.builtin.command: service fail2ban start
+  when:
+    - not (fail2ban_unit_found | bool)
+    - not (fail2ban_dpkg_usable | bool)
+    - fail2ban_init.stat.exists | default(false)
+  changed_when: false
+
+- name: Ensure auditd is running
+  ansible.builtin.service:
+    name: auditd
+    enabled: true
+    state: started
+  when:
+    - security_hardening_packages_audit | length > 0
+    - not (security_hardening_auditd_skip_containers | bool and (ansible_virtualization_type | default('') | lower in ['lxc', 'openvz']))

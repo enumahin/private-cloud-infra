@@ -1,0 +1,12 @@
+---
+storage_backend: "nfs-subdir-external-provisioner"
+storage_namespace: "storage-system"
+storage_kubeconfig: "/etc/kubernetes/admin.conf"
+storage_release_name: "nfs-provisioner"
+storage_chart_repo: "https://kubernetes-sigs.github.io/nfs-subdir-external-provisioner"
+storage_chart_ref: "nfs-subdir-external-provisioner/nfs-subdir-external-provisioner"
+
+# Set these in group_vars/storage.yml
+storage_nfs_server: ""
+storage_nfs_path: ""
+storage_class_name: "nfs-client"

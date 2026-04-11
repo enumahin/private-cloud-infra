@@ -1,0 +1,75 @@
+---
+- name: Create LocalStack data directory
+  file:
+    path: "{{ localstack_data_dir }}"
+    state: directory
+    mode: "0755"
+
+# apply: tags always — so --tags still runs socket/bootstrap when this role is targeted.
+- name: Ensure Docker API is ready for LocalStack container
+  ansible.builtin.include_tasks:
+    file: "{{ role_path }}/../common/tasks/docker_socket_ready.yml"
+    apply:
+      tags:
+        - always
+
+# docker-py on the managed node can raise FileNotFoundError even when the CLI works; use the docker binary.
+- name: Run LocalStack container via Docker CLI
+  vars:
+    _docker_cfg: /var/lib/ansible-docker-isolated
+    _docker_host: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    _docker_sock: "{{ docker_socket_path | default('/var/run/docker.sock', true) }}"
+  block:
+    - name: Pull LocalStack image
+      ansible.builtin.command:
+        argv:
+          - docker
+          - pull
+          - "{{ localstack_image }}"
+      environment:
+        DOCKER_CONFIG: "{{ _docker_cfg }}"
+        DOCKER_HOST: "{{ _docker_host }}"
+      register: localstack_pull
+      changed_when: >-
+        'Downloaded newer image' in ((localstack_pull.stdout | default('')) ~ (localstack_pull.stderr | default('')))
+
+    - name: Check whether LocalStack container exists
+      ansible.builtin.command:
+        argv:
+          - docker
+          - container
+          - inspect
+          - localstack
+      environment:
+        DOCKER_CONFIG: "{{ _docker_cfg }}"
+        DOCKER_HOST: "{{ _docker_host }}"
+      register: localstack_inspect
+      failed_when: false
+      changed_when: false
+
+    # argv built in vars: optional LOCALSTACK_AUTH_TOKEN + ACTIVATE_PRO (see defaults/main.yml).
+    - name: Create LocalStack container
+      ansible.builtin.command:
+        argv: "{{ localstack_container_run_argv }}"
+      environment:
+        DOCKER_CONFIG: "{{ _docker_cfg }}"
+        DOCKER_HOST: "{{ _docker_host }}"
+      vars:
+        # Must be a real list (do not use yaml folded scalars here).
+        localstack_container_run_argv: "{{ ['docker', 'run', '-d', '--name', 'localstack', '--restart', 'always', '-p', (localstack_edge_port | int | string) ~ ':4566', '-e', 'SERVICES=' ~ (localstack_services | join(',')), '-e', 'DEBUG=' ~ ((localstack_debug | bool) | ternary('1', '0')), '-e', 'DATA_DIR=/var/lib/localstack'] + (['-e', 'LOCALSTACK_AUTH_TOKEN=' ~ localstack_auth_token] if (localstack_auth_token | default('') | trim | length) > 0 else []) + ['-e', 'ACTIVATE_PRO=' ~ ('1' if (localstack_activate_pro | default(false) | bool) else '0'), '-v', localstack_data_dir ~ ':/var/lib/localstack', '-v', _docker_sock ~ ':/var/run/docker.sock', localstack_image] }}"
+      when: localstack_inspect.rc != 0
+      register: localstack_create
+      changed_when: true
+
+    - name: Start LocalStack container (already created)
+      ansible.builtin.command:
+        argv:
+          - docker
+          - start
+          - localstack
+      environment:
+        DOCKER_CONFIG: "{{ _docker_cfg }}"
+        DOCKER_HOST: "{{ _docker_host }}"
+      when: localstack_inspect.rc == 0
+      register: localstack_start
+      changed_when: (localstack_start.stdout | default('') | trim | length) > 0

@@ -1,0 +1,32 @@
+---
+ssh_permit_root_login: "prohibit-password"
+ssh_password_authentication: "no"
+security_open_ports:
+  - 22
+
+# Docker publishes ports via iptables DNAT; UFW’s default forward policy is often DROP, so remote hosts cannot reach
+# container ports (e.g. Proxmox → VM:80) while curl on the VM to 127.0.0.1:80 works. Set true on Docker hosts (ci-cd, observability).
+security_ufw_allow_forward_for_docker: false
+
+# Run dpkg --configure -a and apt-get -f install before hardening packages (same idea as role common).
+security_apt_fix_broken: true
+
+# Installed in two apt transactions: base first, then audit. If auditd pulls in deps that conflict with a
+# broken python3.10 stack on Ubuntu 22.04, set security_hardening_packages_audit: [] for that group or fix
+# the host (apt --fix-broken install; optionally security_repair_mixed_python310 below).
+# python3-systemd: fail2ban sshd jail often uses journald on Debian 12+; recommended by fail2ban (see Super User 1830245).
+security_hardening_packages_base:
+  - ufw
+  - fail2ban
+  - python3-systemd
+
+security_hardening_packages_audit:
+  - auditd
+
+# auditd requires kernel audit support; it usually fails to start in LXC/OpenVZ (e.g. Proxmox CTs) with a broken unit.
+# When true, skip installing/starting auditd on guests where ansible_virtualization_type is lxc or openvz.
+security_hardening_auditd_skip_containers: true
+
+# When true on Ubuntu 22.04, upgrades python3.10-minimal / libpython3.10-stdlib / python3.10 together to clear
+# "Depends: python3.10-minimal (= x) but y is to be installed" before installing auditd. Use with care on DB nodes.
+security_repair_mixed_python310: false

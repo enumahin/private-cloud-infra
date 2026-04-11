@@ -1,0 +1,95 @@
+# Cloud Simulation Terraform Module Set
+
+This Terraform stack is organized as a composable module set for a Proxmox-based cloud simulation:
+
+- `module "vpc"`: Computes effective per-AZ bridge and gateway settings.
+- `module "subnet"`: Normalizes host IP outputs for inventory and service wiring.
+- `module "database"`: Creates database LXCs (`db1`, `db2`, `db3`) across AZs.
+- `module "instance"`: Creates VM workloads (`k8s-master`, workers, `ci-cd`, `observability`).
+
+## Layout
+
+```text
+terraform/
+  main.tf
+  variables.tf
+  outputs.tf
+  versions.tf
+  modules/
+    vpc/
+    subnet/
+    database/
+    instance/
+```
+
+## Root Composition
+
+The root module (`terraform/main.tf`) wires the modules in this order:
+
+1. `vpc` computes effective AZ networking.
+2. `subnet` computes canonical/raw IP outputs.
+3. `database` creates LXC database nodes using `vpc.az_nets`.
+4. `instance` creates VM nodes using `vpc.az_nets` and depends on `database`.
+
+## Module Contracts
+
+### `vpc`
+
+- **Inputs**: `use_multi_az`, `use_az_bridges`, `use_single_gateway`, `az*_bridge`, `az*_gateway`, `az*_cidr`, `bridge`, `gateway`
+- **Outputs**: `az_nets` map with keys `az1`, `az2`, `az3`, each containing:
+  - `bridge`
+  - `gateway`
+
+### `subnet`
+
+- **Inputs**: `k8s_master_ip`, `k8s_worker1_ip`, `k8s_worker2_ip`, `ci_cd_ip`, `obs_ip`, `db1_ip`, `db2_ip`, `db3_ip`
+- **Outputs**:
+  - `k8s_master_ip`
+  - `k8s_worker_ips`
+  - `ci_cd_ip`
+  - `observability_ip`
+  - `db_lxc_ips`
+  - `db_lxc_hostnames`
+  - `k8s_nodes_by_az`
+  - `db_lxc_by_az`
+  - `ci_cd_az`
+  - `observability_az`
+  - `postgres_primary_ip`
+
+### `database`
+
+- **Inputs**: `target_node`, `ubuntu_template`, `db_cores`, `db_ram`, `db_disk`, `lxc_password`, `lxc_create_timeout`, `db1_ip`, `db2_ip`, `db3_ip`, `az_nets`
+- **Resources**: `proxmox_lxc.db1`, `proxmox_lxc.db2`, `proxmox_lxc.db3`
+- **Outputs**: `db1_lxc_id`, `db2_lxc_id`, `db3_lxc_id`
+
+### `instance`
+
+- **Inputs**: `target_node`, `vm_template`, `vm_storage`, sizing variables, and `az_nets`
+- **Resources**:
+  - `proxmox_vm_qemu.k8s_master`
+  - `proxmox_vm_qemu.k8s_worker1`
+  - `proxmox_vm_qemu.k8s_worker2`
+  - `proxmox_vm_qemu.ci_cd`
+  - `proxmox_vm_qemu.observability`
+
+## State Safety During Refactor
+
+`moved` blocks are included in root `main.tf` to remap state from the old root-level resource addresses to the new module resource addresses. This prevents Terraform from planning unnecessary destroy/recreate operations solely due to the module refactor.
+
+## Usage
+
+From the `terraform/` directory:
+
+```bash
+terraform init
+terraform validate
+terraform plan
+terraform apply
+```
+
+## Ansible integration
+
+- **`ansible/inventory/terraform_inventory.py`** uses **`terraform -chdir=<dir> output -json`** (default `../terraform`, override with **`TF_DIR`**). Host names (e.g. `k8s-master`, `observability-vm`) and IPs feed **`ansible_host`** and group membership.
+- **`group_vars`** under `ansible/group_vars/` (often via a symlink from `ansible/inventory/group_vars`) templates several values from those hosts—e.g. **`k8s`** uses **`k8s_master`**’s IP for the Kubernetes API advertise address; **`vault_k8s`** builds **`vault_address`** from **`observability-vm`**.
+- Ensure **`k8s_master_ip`** (and networking) allow **every worker** to reach the API on **TCP 6443** at the address Ansible will use (see `ansible/group_vars/k8s.yml`). Multi-AZ routing must match your design (single VIP, routed subnets, or one reachable control-plane IP).
+

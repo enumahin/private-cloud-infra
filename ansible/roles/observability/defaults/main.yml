@@ -1,0 +1,12 @@
+---
+# true = `docker` CLI only (no Python docker-py). Matches cicd_use_docker_cli pattern for urllib3/http+docker issues.
+observability_use_docker_cli: true
+
+prometheus_image: "prom/prometheus:latest"
+prometheus_port: 9090
+grafana_image: "grafana/grafana:latest"
+grafana_port: 3000
+# Official image; docker.io/library/vault no longer exists (use hashicorp/vault).
+vault_image: "hashicorp/vault:latest"
+# When true, Vault runs `server -dev` with a fixed root token id (vault_lab_root_token from group_vars/all.yml). Set false for a manually initialized Vault.
+vault_dev_mode: true

@@ -1,0 +1,4 @@
+---
+openstack_cloud_name: "lab-openstack"
+openstack_auth_url: "https://192.168.11.181/v3"
+openstack_region_name: "RegionOne"

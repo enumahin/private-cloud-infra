@@ -1,0 +1,43 @@
+---
+# Set false to skip Docker on any host (e.g. troubleshooting).
+# K8s nodes use kubelet+containerd (group_vars/k8s.yml); DB LXCs skip via group name in tasks.
+common_install_docker: true
+
+# Append inventory ansible_user (e.g. devops) to these POSIX groups when they exist (ignore_errors per group).
+common_devops_supplementary_groups:
+  - adm
+  - sudo
+  - systemd-journal
+
+# Seconds to poll for /run/docker.sock (or other known paths) before failing.
+common_docker_socket_wait_seconds: 300
+
+# If packages show Docker installed but no API socket after enable, reinstall docker.io or run get.docker.com (docker-ce). Set false when offline.
+common_docker_repair_when_socket_missing: true
+
+# Before the long socket poll: unmask units, apt -f install, reinstall docker-ce+containerd.io or docker.io when /run/docker.sock is missing (set false when offline).
+common_docker_pre_wait_apt_recovery: true
+
+# Full `apt upgrade dist` is aggressive on minimal LXC images and can leave apt half-upgraded.
+common_dist_upgrade: false
+
+# Run `apt-get -f install` before installing packages (fixes "Unmet dependencies" / broken dpkg state).
+common_apt_fix_broken: true
+
+# Full toolset on most nodes; DB LXCs get a minimal set to avoid heavy deps (PackageKit, vim stacks, etc.).
+common_essential_packages_default:
+  - curl
+  - git
+  - vim
+  - software-properties-common
+  - apt-transport-https
+  - ca-certificates
+  - wget
+
+common_essential_packages_databases:
+  - curl
+  - ca-certificates
+  - wget
+
+# community.docker needs PyPI docker>=7.1 (urllib3/requests). apt `python3-docker` pins an older docker-py — leave false to use pip-only in docker_socket_ready.
+common_install_apt_python3_docker: false

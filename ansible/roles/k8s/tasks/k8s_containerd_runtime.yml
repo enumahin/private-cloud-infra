@@ -1,0 +1,67 @@
+---
+# Idempotent: distro containerd + config + daemon + socket wait (same as manual apt install + systemctl).
+- name: Install containerd packages for CRI
+  ansible.builtin.apt:
+    name: "{{ k8s_containerd_packages }}"
+    state: present
+    install_recommends: true
+    update_cache: false
+
+- name: Configure containerd for systemd cgroup driver (kubeadm + kubelet)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    mkdir -p /etc/containerd
+    created=0
+    if [ ! -s /etc/containerd/config.toml ]; then
+      containerd config default > /etc/containerd/config.toml
+      created=1
+    fi
+    if grep -qE 'SystemdCgroup\s*=\s*false' /etc/containerd/config.toml; then
+      sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+      echo NEED_RESTART
+    elif [ "$created" -eq 1 ]; then
+      echo NEED_RESTART
+    fi
+  args:
+    executable: /bin/bash
+  register: k8s_containerd_tune_inner
+  changed_when: "'NEED_RESTART' in (k8s_containerd_tune_inner.stdout | default(''))"
+  failed_when: false
+  when: k8s_containerd_systemd_cgroup | default(true) | bool
+
+- name: Restart containerd after cgroup config change
+  ansible.builtin.systemd:
+    name: containerd
+    state: restarted
+    daemon_reload: true
+  when:
+    - k8s_containerd_systemd_cgroup | default(true) | bool
+    - k8s_containerd_tune_inner is defined
+    - k8s_containerd_tune_inner is changed
+
+- name: Enable and start containerd
+  ansible.builtin.systemd:
+    name: containerd
+    state: started
+    enabled: true
+    daemon_reload: true
+
+- name: Wait for containerd CRI socket (/var/run or /run)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    limit={{ k8s_containerd_socket_wait_seconds | default(120) | int }}
+    for ((i = 1; i <= limit; i++)); do
+      for p in /var/run/containerd/containerd.sock /run/containerd/containerd.sock; do
+        if [ -S "$p" ]; then
+          exit 0
+        fi
+      done
+      sleep 1
+    done
+    echo "containerd.sock missing after ${limit}s" >&2
+    systemctl --no-pager status containerd || true
+    journalctl -u containerd -n 80 --no-pager || true
+    exit 1
+  args:
+    executable: /bin/bash
+  changed_when: false

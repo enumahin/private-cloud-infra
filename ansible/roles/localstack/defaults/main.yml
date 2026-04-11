@@ -1,0 +1,20 @@
+---
+localstack_image: "localstack/localstack:latest"
+localstack_edge_port: 4566
+localstack_data_dir: "/srv/localstack"
+localstack_debug: false
+
+# Unified LocalStack image: without a token, set ACTIVATE_PRO=0 so the container starts with non-Pro behavior.
+# For full "LocalStack for AWS" activation, register at https://app.localstack.cloud and set localstack_auth_token (prefer Ansible Vault).
+localstack_activate_pro: false
+localstack_auth_token: ""
+
+# Commonly used services in a cloud simulation lab.
+localstack_services:
+  - s3
+  - sqs
+  - sns
+  - dynamodb
+  - lambda
+  - apigateway
+  - iam

@@ -1,0 +1,12 @@
+---
+# Observability VM (Prometheus, Grafana, etc.) - az2; Docker engine from all.yml for containerized stack.
+
+security_ufw_allow_forward_for_docker: true
+
+prometheus_image: "prom/prometheus:latest"
+prometheus_port: 9090
+grafana_image: "grafana/grafana:latest"
+grafana_port: 3000
+vault_image: "hashicorp/vault:latest"
+# Match vault_k8s: use vault_lab_root_token when vault_dev_mode is true (see roles/observability/defaults).
+vault_dev_mode: true

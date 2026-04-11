@@ -1,0 +1,136 @@
+---
+- name: Update apt cache
+  ansible.builtin.apt:
+    update_cache: true
+
+- name: Complete any interrupted dpkg configuration
+  ansible.builtin.command: dpkg --configure -a
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  register: dpkg_configure
+  changed_when: "'Setting up' in ((dpkg_configure.stdout | default('')) ~ (dpkg_configure.stderr | default('')))"
+  failed_when: false
+  when: backups_apt_fix_broken | bool
+
+- name: Fix broken apt/dpkg state
+  ansible.builtin.command: apt-get -y -f install
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  register: apt_fix_broken
+  changed_when: "'Setting up' in apt_fix_broken.stdout or 'Unpacking' in apt_fix_broken.stdout"
+  failed_when: apt_fix_broken.rc != 0
+  when: backups_apt_fix_broken | bool
+
+- name: Align Python 3.10 packages on Ubuntu 22.04 (optional mixed-version recovery)
+  ansible.builtin.apt:
+    name:
+      - python3.10-minimal
+      - libpython3.10-stdlib
+      - python3.10
+    state: latest
+    update_cache: false
+  when:
+    - backups_repair_mixed_python310 | bool
+    - ansible_distribution == 'Ubuntu'
+    - ansible_distribution_version == '22.04'
+
+- name: Fix apt again after Python alignment
+  ansible.builtin.command: apt-get -y -f install
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  register: apt_fix_after_py
+  changed_when: "'Setting up' in apt_fix_after_py.stdout or 'Unpacking' in apt_fix_after_py.stdout"
+  failed_when: apt_fix_after_py.rc != 0
+  when:
+    - backups_repair_mixed_python310 | bool
+    - ansible_distribution == 'Ubuntu'
+    - ansible_distribution_version == '22.04'
+
+- name: Ensure backup tooling exists
+  ansible.builtin.apt:
+    name:
+      - restic
+      - postgresql-client
+      - tar
+    state: present
+    install_recommends: true
+
+- name: Ensure backup root directory exists
+  file:
+    path: "{{ backup_root_dir }}"
+    state: directory
+    mode: "0750"
+
+- name: Install database backup script
+  copy:
+    dest: /usr/local/bin/backup-postgres.sh
+    mode: "0750"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      mkdir -p "{{ backup_root_dir }}/postgres"
+      pg_dumpall -U postgres > "{{ backup_root_dir }}/postgres/all-$(date +%F-%H%M).sql"
+  when: backup_postgres_enabled | bool
+
+- name: Install GitLab backup script
+  copy:
+    dest: /usr/local/bin/backup-gitlab.sh
+    mode: "0750"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      mkdir -p "{{ backup_root_dir }}/gitlab"
+      docker exec gitlab gitlab-backup create || true
+      tar -czf "{{ backup_root_dir }}/gitlab/gitlab-$(date +%F-%H%M).tgz" /srv/gitlab
+  when: backup_gitlab_enabled | bool
+
+- name: Install SonarQube data backup script
+  copy:
+    dest: /usr/local/bin/backup-sonarqube.sh
+    mode: "0750"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      mkdir -p "{{ backup_root_dir }}/sonarqube"
+      tar -czf "{{ backup_root_dir }}/sonarqube/sonarqube-$(date +%F-%H%M).tgz" -C / srv/sonarqube
+  when: backup_sonarqube_enabled | bool
+
+- name: Install Vault backup script
+  copy:
+    dest: /usr/local/bin/backup-vault.sh
+    mode: "0750"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      mkdir -p "{{ backup_root_dir }}/vault"
+      tar -czf "{{ backup_root_dir }}/vault/vault-$(date +%F-%H%M).tgz" /var/lib/vault || true
+  when: backup_vault_enabled | bool
+
+- name: Configure backup cron jobs
+  cron:
+    name: "{{ item.name }}"
+    minute: "{{ item.minute }}"
+    hour: "{{ item.hour }}"
+    user: root
+    job: "{{ item.job }}"
+  loop:
+    - { name: "Postgres backup", minute: "0", hour: "2", job: "/usr/local/bin/backup-postgres.sh" }
+    - { name: "GitLab backup", minute: "20", hour: "2", job: "/usr/local/bin/backup-gitlab.sh" }
+    - { name: "Vault backup", minute: "40", hour: "2", job: "/usr/local/bin/backup-vault.sh" }
+
+- name: Configure SonarQube backup cron
+  cron:
+    name: "SonarQube backup"
+    minute: "30"
+    hour: "2"
+    user: root
+    job: /usr/local/bin/backup-sonarqube.sh
+    state: "{{ 'present' if backup_sonarqube_enabled | bool else 'absent' }}"
+
+- name: Configure retention cleanup
+  cron:
+    name: "Backup retention cleanup"
+    minute: "55"
+    hour: "2"
+    user: root
+    job: "find {{ backup_root_dir }} -type f -mtime +{{ backup_retention_days }} -delete"

@@ -1,0 +1,6 @@
+---
+logging_kubeconfig: "/etc/kubernetes/admin.conf"
+loki_namespace: "logging"
+loki_release_name: "loki"
+loki_chart_repo: "https://grafana.github.io/helm-charts"
+loki_chart_ref: "grafana/loki-stack"

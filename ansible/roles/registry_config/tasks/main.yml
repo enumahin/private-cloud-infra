@@ -1,0 +1,79 @@
+---
+# Host path is bind-mounted into the GitLab container as /etc/gitlab; gitlab.rb may not exist until GitLab runs once.
+- name: Ensure Docker API is ready for GitLab registry configuration
+  ansible.builtin.include_tasks:
+    file: "{{ role_path }}/../common/tasks/docker_socket_ready.yml"
+
+- name: Ensure GitLab config directory exists
+  ansible.builtin.file:
+    path: "{{ gitlab_config_path | dirname }}"
+    state: directory
+    mode: "0755"
+
+- name: Ensure gitlab.rb exists (stub if GitLab has not created it yet)
+  ansible.builtin.copy:
+    dest: "{{ gitlab_config_path }}"
+    mode: "0644"
+    force: false
+    content: |
+      # Managed by Ansible — registry_config role; GitLab will merge on reconfigure.
+
+- name: Enable GitLab Container Registry external URL
+  ansible.builtin.lineinfile:
+    path: "{{ gitlab_config_path }}"
+    regexp: "^#?registry_external_url"
+    line: "registry_external_url '{{ gitlab_registry_external_url }}'"
+    create: true
+
+- name: Configure GitLab registry listen port
+  ansible.builtin.blockinfile:
+    path: "{{ gitlab_config_path }}"
+    create: true
+    marker: "# {mark} ANSIBLE MANAGED REGISTRY"
+    block: |
+      gitlab_rails['registry_enabled'] = true
+      registry_nginx['enable'] = true
+      registry_nginx['listen_port'] = {{ gitlab_registry_port }}
+
+# Match cicd role: same DOCKER_* so CLI sees the same daemon/socket as docker_container.
+- name: Start GitLab container if present (stopped after reboot, disk pressure, or failed healthcheck)
+  vars:
+    _registry_docker_env:
+      DOCKER_CONFIG: /var/lib/ansible-docker-isolated
+      DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+  block:
+    - name: Start GitLab container if it exists but is not running
+      ansible.builtin.command: docker start gitlab
+      environment: "{{ _registry_docker_env }}"
+      register: registry_gitlab_start
+      failed_when: >
+        registry_gitlab_start.rc | int != 0 and
+        ('No such container' not in (registry_gitlab_start.stderr | default('')))
+      changed_when: registry_gitlab_start.rc | int == 0
+
+    - name: Fail when GitLab container is missing
+      ansible.builtin.fail:
+        msg: >-
+          No Docker container named "gitlab" on this host. Deploy GitLab first
+          (e.g. ansible/playbooks/03-ci-cd.yml — cicd role), then re-run this playbook.
+      when:
+        - registry_gitlab_start.rc | int != 0
+        - "'No such container' in (registry_gitlab_start.stderr | default(''))"
+
+    - name: Wait until GitLab container accepts docker exec
+      ansible.builtin.command: docker exec gitlab true
+      environment: "{{ _registry_docker_env }}"
+      register: registry_gitlab_exec_ready
+      until: registry_gitlab_exec_ready.rc | int == 0
+      retries: 36
+      delay: 5
+      changed_when: false
+      when: registry_gitlab_start.rc | int == 0
+
+    # Queues safely if Omnibus Cinc is already running (same WARN you see on the host); can take many minutes.
+    - name: Reconfigure GitLab
+      ansible.builtin.command: docker exec gitlab gitlab-ctl reconfigure
+      environment: "{{ _registry_docker_env }}"
+      when: registry_gitlab_start.rc | int == 0
+      async: "{{ registry_gitlab_reconfigure_async_seconds | int }}"
+      poll: "{{ registry_gitlab_reconfigure_poll_seconds | int }}"

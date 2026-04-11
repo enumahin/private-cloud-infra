@@ -1,0 +1,21 @@
+---
+# Ubuntu 22.04 DB LXCs: mixed python3.10 versions break apt (security_hardening, backups, etc.).
+security_repair_mixed_python310: true
+
+# Proxmox CTs: auditd cannot run (no usable kernel audit in the guest); omit it even if virt facts differ.
+security_hardening_packages_audit: []
+
+# Native PostgreSQL only; common role skips Docker tasks for group `databases` anyway — explicit for clarity.
+common_install_docker: false
+
+# Database group: postgres_replication role uses these
+# az is set per-host via dynamic inventory or host_vars (db1=az1, db2=az2, db3=az3)
+postgres_version: "14"
+postgres_primary_host: "db1"
+# Leave empty to use db1's ansible_host. Set explicitly only if you must override inventory/Terraform.
+postgres_primary_ip: ""
+postgres_replication_cidr: "192.168.0.0/16"   # allow replication from all AZs (10.x, 11.x, 12.x)
+postgres_replication_wait_timeout: 600
+postgres_listen_addresses: "*"
+postgres_ufw_allow_replication: true
+postgres_trigger_file: "/tmp/failover.trigger"

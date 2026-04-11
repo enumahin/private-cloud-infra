@@ -1,0 +1,312 @@
+---
+# Match ansible.cfg [defaults] remote_tmp. Pre-create with sticky bit so Ansible/become_user (e.g. postgres) do not fight over 0700.
+- name: Ensure Ansible remote_tmp directory exists
+  ansible.builtin.file:
+    path: /tmp/.ansible-remote
+    state: directory
+    mode: "01777"
+
+- name: Update apt cache
+  apt:
+    update_cache: yes
+
+- name: Complete any interrupted dpkg configuration
+  ansible.builtin.command: dpkg --configure -a
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  register: dpkg_configure
+  changed_when: "'Setting up' in ((dpkg_configure.stdout | default('')) ~ (dpkg_configure.stderr | default('')))"
+  failed_when: false
+  when: common_apt_fix_broken | bool
+
+- name: Fix broken apt/dpkg state (required after partial upgrades or failed installs)
+  ansible.builtin.command: apt-get -y -f install
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  register: apt_fix_broken
+  changed_when: "'Setting up' in apt_fix_broken.stdout or 'Unpacking' in apt_fix_broken.stdout"
+  failed_when: apt_fix_broken.rc != 0
+  when: common_apt_fix_broken | bool
+
+- name: Optional full distribution upgrade
+  apt:
+    upgrade: dist
+    update_cache: yes
+  when: common_dist_upgrade | bool
+
+- name: Install essential packages
+  apt:
+    name: "{{ common_essential_packages_databases if 'databases' in group_names else common_essential_packages_default }}"
+    state: present
+    install_recommends: true
+
+# Database LXCs use native PostgreSQL; Docker is not required and often breaks in minimal LXC images.
+# Only skip docker.io when docker-ce is *fully* installed; dpkg-query alone can return rc 0 with empty/wrong output and skip docker.io while no /usr/bin/docker exists.
+- name: Check whether Docker CE (docker-ce) is fully installed
+  ansible.builtin.shell: |
+    set -euo pipefail
+    st="$(dpkg-query -W -f='${Status}' docker-ce 2>/dev/null || true)"
+    test "$st" = 'install ok installed'
+  args:
+    executable: /bin/bash
+  register: common_docker_ce
+  changed_when: false
+  failed_when: false
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+
+# Idempotent: same as `apt install docker.io` on every run when Docker is wanted — no PATH/dpkg guessing.
+# Skipped on k8s (common_install_docker false) and databases (role skips whole chain). Never mixed with docker-ce.
+- name: Ensure Docker engine package (docker.io) is installed
+  ansible.builtin.apt:
+    name: docker.io
+    state: present
+    install_recommends: true
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - (common_docker_ce.rc | default(1)) | int != 0
+  register: docker_pkg
+
+# Engine: docker.io install ok, or fully-installed docker-ce from Docker Inc.
+- name: Set fact — Docker engine is available for socket/python-docker tasks
+  ansible.builtin.set_fact:
+    common_has_docker_engine: "{{ (docker_pkg is defined and docker_pkg is succeeded) or (common_docker_ce is defined and common_docker_ce.rc | int == 0) }}"
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+
+- name: Verify docker.io left a client binary on disk
+  ansible.builtin.stat:
+    path: /usr/bin/docker
+  register: common_docker_bin_verify
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - (common_docker_ce.rc | default(1)) | int != 0
+
+- name: Reinstall docker.io when client binary is missing after apt
+  ansible.builtin.command:
+    argv:
+      - apt-get
+      - install
+      - -y
+      - --reinstall
+      - docker.io
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  register: common_docker_reinstall_io
+  changed_when: "'Setting up docker.io' in (common_docker_reinstall_io.stdout | default('')) or 'Unpacking' in (common_docker_reinstall_io.stdout | default(''))"
+  failed_when: false
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - (common_docker_ce.rc | default(1)) | int != 0
+    - common_docker_bin_verify is defined
+    - not (common_docker_bin_verify.stat.exists | default(false))
+
+- name: Fail if docker client is still missing (wrong host, broken apt, or masked package)
+  ansible.builtin.stat:
+    path: /usr/bin/docker
+  register: common_docker_bin_final
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - (common_docker_ce.rc | default(1)) | int != 0
+
+- name: Fail when docker.io did not provide /usr/bin/docker
+  ansible.builtin.fail:
+    msg: >-
+      After installing docker.io, /usr/bin/docker is still missing on {{ inventory_hostname }}.
+      Confirm this is the same host Ansible targeted (e.g. inventory name ci-cd vs hostname ci-cd-server).
+      On the VM run: sudo apt-get update && sudo apt-get install -y --reinstall docker.io && ls -la /usr/bin/docker
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - (common_docker_ce.rc | default(1)) | int != 0
+    - common_docker_bin_final is defined
+    - not (common_docker_bin_final.stat.exists | default(false))
+
+# ansible.builtin.systemd often reports "Could not find the requested service docker: host" right after apt
+# installs docker.io; reload systemd first, then use systemctl directly (see security_hardening fail2ban pattern).
+- name: Reload systemd after Docker package install
+  ansible.builtin.command: systemctl daemon-reload
+  changed_when: false
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - common_has_docker_engine | default(false) | bool
+
+- name: Enable and start docker.socket
+  ansible.builtin.command: systemctl enable --now docker.socket
+  register: docker_socket_cmd
+  changed_when: "'Created symlink' in (docker_socket_cmd.stderr | default('') ~ docker_socket_cmd.stdout | default(''))"
+  failed_when: false
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - common_has_docker_engine | default(false) | bool
+
+- name: Enable and start docker.service (systemctl; never use ansible systemd module here)
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - enable
+      - --now
+      - docker.service
+  register: docker_primary_enable
+  changed_when: "'Created symlink' in (docker_primary_enable.stderr | default('') ~ docker_primary_enable.stdout | default(''))"
+  ignore_errors: true
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - common_has_docker_engine | default(false) | bool
+
+- name: Install Docker Engine via official script (fallback when docker.service still unavailable)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    curl -fsSL https://get.docker.com | sh
+  args:
+    executable: /bin/bash
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - docker_pkg is defined
+    - docker_pkg is succeeded
+    - docker_primary_enable is defined
+    - docker_primary_enable is failed
+
+- name: Reload systemd after get.docker.com (new unit files)
+  ansible.builtin.command: systemctl daemon-reload
+  changed_when: false
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - docker_primary_enable is defined
+    - docker_primary_enable is failed
+
+- name: Enable and start docker.service after fallback install
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - enable
+      - --now
+      - docker.service
+  register: docker_fallback_enable
+  changed_when: "'Created symlink' in (docker_fallback_enable.stderr | default('') ~ docker_fallback_enable.stdout | default(''))"
+  failed_when: false
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - docker_primary_enable is defined
+    - docker_primary_enable is failed
+
+# docker-ce-only hosts skip docker_pkg; get.docker.com above never ran. Probe the API socket and repair before the long wait in docker_socket_ready.yml.
+- name: Check for Docker API socket after systemd enable
+  ansible.builtin.stat:
+    path: /run/docker.sock
+    follow: true
+  register: common_docker_listen_sock
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - common_has_docker_engine | default(false) | bool
+    - common_docker_repair_when_socket_missing | default(true) | bool
+
+- name: Reinstall docker.io when API socket missing (no docker-ce on host)
+  ansible.builtin.command:
+    argv:
+      - apt-get
+      - install
+      - -y
+      - --reinstall
+      - docker.io
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  register: common_docker_io_reinstall
+  changed_when: >-
+    'Setting up docker.io' in (common_docker_io_reinstall.stdout | default(''))
+    or 'Unpacking' in (common_docker_io_reinstall.stdout | default(''))
+  failed_when: false
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - common_has_docker_engine | default(false) | bool
+    - common_docker_repair_when_socket_missing | default(true) | bool
+    - common_docker_listen_sock is defined
+    - not ((common_docker_listen_sock.stat.exists | default(false)) and (common_docker_listen_sock.stat.issock | default(false)))
+    - (common_docker_ce.rc | default(1)) | int != 0
+
+- name: Repair Docker CE with official install script when API socket missing
+  ansible.builtin.shell: |
+    set -euo pipefail
+    curl -fsSL https://get.docker.com | sh
+  args:
+    executable: /bin/bash
+  register: common_docker_ce_repair_script
+  changed_when: common_docker_ce_repair_script.rc == 0
+  failed_when: false
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - common_has_docker_engine | default(false) | bool
+    - common_docker_repair_when_socket_missing | default(true) | bool
+    - common_docker_listen_sock is defined
+    - not ((common_docker_listen_sock.stat.exists | default(false)) and (common_docker_listen_sock.stat.issock | default(false)))
+    - (common_docker_ce.rc | default(1)) | int == 0
+
+- name: Reload systemd and restart Docker stack after socket repair
+  ansible.builtin.shell: |
+    set +e
+    systemctl daemon-reload
+    systemctl reset-failed docker.service docker.socket containerd.service 2>/dev/null
+    systemctl enable containerd 2>/dev/null
+    systemctl start containerd 2>/dev/null
+    systemctl enable docker.socket docker.service 2>/dev/null
+    systemctl start docker.socket 2>/dev/null
+    systemctl restart docker.service 2>/dev/null
+  args:
+    executable: /bin/bash
+  changed_when: false
+  failed_when: false
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - common_has_docker_engine | default(false) | bool
+    - common_docker_listen_sock is defined
+    - not ((common_docker_listen_sock.stat.exists | default(false)) and (common_docker_listen_sock.stat.issock | default(false)))
+
+# docker_container needs docker Python bindings on the managed node; socket may appear only after an explicit start.
+- name: Python Docker SDK and Docker API socket (for docker_container module)
+  ansible.builtin.import_tasks: docker_socket_ready.yml
+  when:
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - common_has_docker_engine | default(false) | bool
+
+# Use ansible_user (inventory SSH user), not ansible_user_id — under become that fact can be root.
+- name: Add SSH user to standard supplementary groups
+  ansible.builtin.user:
+    name: "{{ ansible_user }}"
+    groups: "{{ item }}"
+    append: true
+  loop: "{{ common_devops_supplementary_groups | default([]) }}"
+  when:
+    - ansible_user is defined
+    - (ansible_user | string | trim | length) > 0
+    - ansible_user != 'root'
+  ignore_errors: true
+
+- name: Add SSH user to docker group when Docker engine is present
+  ansible.builtin.user:
+    name: "{{ ansible_user }}"
+    groups: docker
+    append: true
+  when:
+    - ansible_user is defined
+    - ansible_user != 'root'
+    - common_install_docker | bool
+    - "'databases' not in group_names"
+    - common_has_docker_engine | default(false) | bool
+  ignore_errors: true

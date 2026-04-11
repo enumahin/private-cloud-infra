@@ -1,0 +1,14 @@
+---
+# If `apt install vault` fails: set vault_hashicorp_apt_suite (e.g. jammy, noble, bookworm),
+# or vault_hashicorp_apt_include_arch / vault_hashicorp_apt_jammy_fallback in roles/vault_k8s/defaults.
+#
+# Vault HTTP API — must be reachable FROM the host that runs vault_k8s (usually k8s-master). Wrong IP causes
+# "dial tcp … connect: no route to host".
+# Default: Vault container from roles/observability (port 8200) on observability-vm — IP comes from Terraform
+# (terraform_inventory.py) or inventory.ini via ansible_host, not a second hardcoded copy.
+# Override this whole string if Vault is on another host/LB (e.g. vault_address: "https://vault.example.com").
+vault_address: "http://{{ hostvars['observability-vm']['ansible_host'] }}:8200"
+vault_auth_path: "kubernetes"
+vault_role_name: "app-secrets"
+vault_namespace: "default"
+vault_service_account: "default"

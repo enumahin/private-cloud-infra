@@ -1,0 +1,6 @@
+---
+- hosts: localstack
+  become: true
+  roles:
+    - common
+    - localstack
