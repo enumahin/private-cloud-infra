@@ -1,0 +1,27 @@
+# Managed by Ansible — loadbalancer (Layer-2 LB → db1–db3 Patroni HAProxy)
+global
+    log /dev/log local0
+    maxconn 4000
+    user haproxy
+    group haproxy
+    daemon
+
+defaults
+    log global
+    mode tcp
+    option tcplog
+    timeout connect 10s
+    timeout client 24h
+    timeout server 24h
+
+# Single entry for apps: balances across db1/db2/db3 each running HAProxy → current Patroni primary.
+# Do not use on-marked-down shutdown-sessions here: brief check flaps would kill long DDL (e.g. GitLab db:migrate InitSchema).
+# Do not set fall too low: outer LB marks a node down quickly and can disrupt multi-minute Postgres sessions.
+listen postgres_via_db_nodes
+    bind *:{{ lb_listen_port }}
+    balance roundrobin
+    # Layer-4 checks only — avoid option tcp-check here (can interact badly with PostgreSQL behind a second HAProxy).
+    default-server inter 5s fall 6 rise 2
+{% for h in groups['databases'] | sort %}
+    server {{ h }} {{ hostvars[h].ansible_host }}:{{ lb_backend_port }} check
+{% endfor %}

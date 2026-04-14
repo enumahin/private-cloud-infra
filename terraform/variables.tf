@@ -113,6 +113,28 @@ variable "db2_ip" { default = "192.168.11.86/24" }
 # AZ3 (vmbr12): db3
 variable "db3_ip" { default = "192.168.11.87/24" }
 
+# General-purpose HAProxy LXC (Ansible `loadbalancer`; starts with DB backends). Must not collide with other static IPs.
+variable "lb_ip" {
+  default     = "192.168.11.89/24"
+  description = "load-balancer CT address (CIDR); hostname db-lb; apps use host:5000 for Postgres via Patroni initially"
+}
+variable "lb_az" {
+  default     = "az1"
+  description = "Attach lb LXC to az1|az2|az3 bridge from vpc.az_nets"
+}
+variable "lb_ram" {
+  default     = 512
+  description = "lb LXC RAM (MB)"
+}
+variable "lb_cores" {
+  default     = 1
+  description = "lb LXC CPU cores"
+}
+variable "lb_disk" {
+  default     = "8G"
+  description = "lb LXC rootfs size"
+}
+
 # ------------------------------------------------------------------------------
 # RAM & CPU
 # ------------------------------------------------------------------------------

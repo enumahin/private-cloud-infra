@@ -5,8 +5,14 @@ security_ufw_allow_forward_for_docker: true
 
 prometheus_image: "prom/prometheus:latest"
 prometheus_port: 9090
+observability_prometheus_data_dir: "/srv/prometheus/data"
+
 grafana_image: "grafana/grafana:latest"
 grafana_port: 3000
+observability_grafana_data_dir: "/srv/grafana/data"
+# Grafana SQL metadata → Patroni via lb_ip (same as apps_postgres_via_lb / 19-app-postgres-bootstrap).
+observability_grafana_use_external_postgresql: "{{ apps_postgres_via_lb | default(false) }}"
+
 vault_image: "hashicorp/vault:latest"
 # Match vault_k8s: use vault_lab_root_token when vault_dev_mode is true (see roles/observability/defaults).
 vault_dev_mode: true

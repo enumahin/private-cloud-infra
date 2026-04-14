@@ -3,6 +3,20 @@
 # false = use community.docker.docker_container (requires PyPI docker>=7.1 on the target).
 cicd_use_docker_cli: true
 
+# Install Go toolchain on ci-cd VM (for runners, build tooling, and ad-hoc CLI usage).
+cicd_install_go: true
+cicd_go_packages:
+  - golang-go
+
+# Install multiple Java LTS runtimes/JDKs on ci-cd VM.
+# Note: Ubuntu 24.04 may not ship openjdk-8-jdk in default repos; override cicd_java_packages if needed
+# (e.g. temurin-8-jdk/msopenjdk-8 from your configured vendor repository).
+cicd_install_java: true
+cicd_java_packages:
+  - openjdk-8-jdk
+  - openjdk-17-jdk
+  - openjdk-21-jdk
+
 gitlab_image: "gitlab/gitlab-ce:latest"
 gitlab_http_port: 80
 gitlab_https_port: 443
@@ -14,13 +28,57 @@ gitlab_registry_port: 5050
 gitlab_external_url: ""
 # GitLab recommends ≥256m for webpack/Puma; low shm can contribute to odd UI failures.
 gitlab_docker_shm_size: "256m"
+# Safe default memory cap for shared CI/CD VMs; tune up on larger hosts.
+gitlab_memory_limit: "4g"
 # Wait for /srv/gitlab/config/gitlab.rb before patching external_url (disable if GitLab is intentionally absent).
 cicd_wait_for_gitlab_config: true
+# Before gitlab-ctl reconfigure: wait until no cinc-client is running (avoids "Cinc Client is running" / overlapping runs).
+cicd_gitlab_wait_for_cinc_before_reconfigure: true
+# retries * delay ≈ max wait (default 480 * 15s = 2h) for a stuck previous reconfigure to finish.
+cicd_gitlab_wait_cinc_retries: 480
+cicd_gitlab_wait_cinc_delay_seconds: 15
+# Set true to always run gitlab-ctl reconfigure when gitlab.rb exists (idempotent but slow). Use after a failed/partial reconfigure or manual gitlab.rb edits; set back to false after success.
+cicd_gitlab_force_reconfigure: false
+# Host paths bind-mounted into the container: config → /etc/gitlab, logs → /var/log/gitlab, data → /var/opt/gitlab.
+# Bundled Omnibus PostgreSQL stores under /var/opt/gitlab/postgresql (i.e. {{ gitlab_data_dir }}/data/postgresql on the host).
 gitlab_data_dir: "/srv/gitlab"
 # Community Build (active). The old `lts-community` tag can show "no longer active" in the UI — use `community` or `latest`.
 sonarqube_image: "sonarqube:community"
 sonarqube_port: 9000
 # Bind mounts: data (incl. embedded DB), logs, extensions (plugins). Conf stays in the image; override via env if needed.
 sonarqube_data_dir: "/srv/sonarqube"
+# Safe default memory cap for shared CI/CD VMs; tune up on larger hosts.
+sonarqube_memory_limit: "2g"
+# Conservative JVM caps to reduce host OOM risk on small labs.
+sonarqube_web_java_opts: "-Xms512m -Xmx1024m"
+sonarqube_ce_java_opts: "-Xms512m -Xmx1024m"
+sonarqube_search_java_opts: "-Xms512m -Xmx1024m"
+# Appended to SONAR_SEARCH_JAVAOPTS (embedded Elasticsearch). Lab/small-disk only: relax allocation watermarks.
+# Does not replace freeing disk — if the filesystem is full, ES still fails to write under data/es8 (e.g. cannot create config dir).
+# Example (Ubuntu ~25G root): '-Ecluster.routing.allocation.disk.watermark.low=92% -Ecluster.routing.allocation.disk.watermark.high=96% -Ecluster.routing.allocation.disk.watermark.flood_stage=97%'
+cicd_sonar_es_search_javaopts_extra: ""
 # Set false to skip SonarQube (saves RAM); docker CLI path respects this too.
 run_sonarqube: true
+# One-shot recovery: stop SonarQube and delete embedded ES indices (es7/es8) under sonarqube_data_dir/data.
+# Use after switching to SONAR_JDBC_* if logs show ES RED / no_shard_available / dbVendor 503, then set back to false.
+cicd_sonar_reset_elasticsearch_data: false
+
+# Patroni via db-lb (group_vars/all.yml apps_postgres_via_lb + 19-app-postgres-bootstrap). Override in group_vars/ci_cd.yml
+# (e.g. gitlab_use_external_postgresql: false) to use Omnibus bundled PostgreSQL inside the container instead of Patroni.
+# Do not set gitlab_rails['databases']['ci']['enable'] = false — GitLab 17+ needs main + ci in database.yml; Omnibus defaults CI to the same DB as main (no duplicate migrations).
+gitlab_use_external_postgresql: "{{ apps_postgres_via_lb | default(false) }}"
+# false (default): gitlab_rails['db_host'] = lb_ip (same as SonarQube JDBC). Outer db-lb round-robins to db1–db3:5000; each node’s Patroni HAProxy only sends to the current primary (HTTP /primary check). Set true to use the first `databases` host :5000 only (bypass VIP — useful if you debug the LB chain).
+gitlab_external_db_use_single_patroni_haproxy: false
+# After 19-app-postgres-bootstrap the DB is empty; Omnibus only auto-migrates on full reconfigure. Run migrations so Rails tables (e.g. application_settings) exist.
+cicd_gitlab_run_external_db_migrate: true
+# db:migrate can run 30+ minutes (InitSchema). Retries help if Patroni/primary restarts mid-migration (transient PG::ConnectionBad).
+cicd_gitlab_db_migrate_max_attempts: 5
+cicd_gitlab_db_migrate_retry_delay_seconds: 120
+# true = SONAR_JDBC_* → Patroni (lb_ip). false = embedded DB (H2) under sonarqube_data_dir/data via bind mount — override in group_vars/ci_cd.yml.
+sonarqube_use_external_postgresql: "{{ apps_postgres_via_lb | default(false) }}"
+gitlab_external_db_name: gitlabhq_production
+gitlab_external_db_user: gitlab
+gitlab_external_db_password: "{{ gitlab_postgres_password | default('change-me-gitlab-db') }}"
+sonarqube_external_db_name: sonar
+sonarqube_external_db_user: sonar
+sonarqube_external_db_password: "{{ sonarqube_postgres_password | default('change-me-sonar-db') }}"

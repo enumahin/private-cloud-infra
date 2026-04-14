@@ -1,0 +1,64 @@
+# Managed by Ansible — patroni_ha
+scope: {{ patroni_scope }}
+namespace: "{{ patroni_namespace }}"
+name: {{ inventory_hostname }}
+
+restapi:
+  listen: 0.0.0.0:{{ patroni_restapi_port }}
+  connect_address: {{ ansible_host }}:{{ patroni_restapi_port }}
+
+etcd3:
+  hosts:
+{% for h in groups['databases'] | sort %}
+    - {{ hostvars[h].ansible_host }}:2379
+{% endfor %}
+
+bootstrap:
+  dcs:
+    ttl: 30
+    loop_wait: 10
+    retry_timeout: 30
+    maximum_lag_on_failover: 1048576
+    postgresql:
+      use_pg_rewind: true
+      use_slots: true
+      parameters:
+        max_connections: 200
+        max_wal_senders: 10
+        max_replication_slots: 10
+        wal_level: replica
+        hot_standby: 'on'
+        wal_log_hints: 'on'
+
+  initdb:
+    - locale: C.UTF-8
+    - encoding: UTF8
+    - data-checksums
+
+  pg_hba:
+    - host replication {{ postgres_replication_user }} {{ patroni_firewall_cidr }} md5
+    - host all all {{ patroni_firewall_cidr }} md5
+{% for line in patroni_pg_hba_extra | default([]) %}
+    - {{ line }}
+{% endfor %}
+
+postgresql:
+  listen: 0.0.0.0:5432
+  connect_address: {{ ansible_host }}:5432
+  data_dir: {{ patroni_postgresql_data_dir }}
+  bin_dir: /usr/lib/postgresql/{{ postgres_version }}/bin
+  authentication:
+    replication:
+      username: {{ postgres_replication_user }}
+      password: {{ postgres_replication_password }}
+    superuser:
+      username: postgres
+      password: {{ patroni_postgres_superuser_password }}
+
+  # Long DDL (e.g. GitLab structure.sql in one transaction) — avoid server-side cutoffs
+  parameters:
+    statement_timeout: 0
+    idle_in_transaction_session_timeout: 0
+
+tags:
+  nofailover: false

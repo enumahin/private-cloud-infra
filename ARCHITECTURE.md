@@ -80,13 +80,13 @@ proxmox-private-cloud/
 │   │   ├── 02-k8s.yml      # → roles/k8s (with AZ labels)
 │   │   ├── 03-ci-cd.yml    # → roles/cicd (GitLab, SonarQube)
 │   │   ├── 04-observability.yml  # → roles/observability (or in-cluster)
-│   │   └── 05-databases.yml # → roles/postgres_replication
+│   │   └── 05-databases.yml # → roles/patroni_ha (etcd + Patroni + HAProxy)
 │   └── roles/
 │       ├── common/
 │       ├── k8s/            # Install K8s, set topology.kubernetes.io/zone
 │       ├── cicd/            # GitLab, runner, SonarQube
 │       ├── observability/
-│       └── postgres_replication/
+│       └── patroni_ha/
 │
 ├── python/
 │   ├── dynamic_inventry.py  # Terraform outputs → Ansible JSON (with AZ)
@@ -195,7 +195,7 @@ proxmox-private-cloud/
 ## 6. Implementation Order (Suggested)
 
 1. **Terraform**: Add AZ variables, bridges, and per-AZ IPs; update outputs for dynamic inventory.
-2. **Ansible**: Refactor playbooks to roles (common, k8s with zone labels, cicd, observability); keep postgres_replication; add `az` to group_vars/host_vars from inventory.
+2. **Ansible**: Refactor playbooks to roles (common, k8s with zone labels, cicd, observability, patroni_ha); add `az` to group_vars/host_vars from inventory.
 3. **Python**: Extend dynamic inventory to include `az` and optional per-AZ groups from Terraform outputs.
 4. **GitOps layout**: Create `gitops/cluster` and `gitops/apps`; add ArgoCD app-of-apps or single app for bootstrap.
 5. **ArgoCD**: Install via Ansible or Helm; point at `gitops/` repo (or this repo path).

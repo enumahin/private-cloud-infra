@@ -1,5 +1,6 @@
 ---
 # LocalStack VM group variables (Docker engine from all.yml; container via roles/localstack).
+# Secrets: group_vars/localstack_secrets.yml (ansible-vault; vault_localstack_auth_token) — see ansible/README.md.
 
 localstack_image: "localstack/localstack:latest"
 localstack_edge_port: 4566

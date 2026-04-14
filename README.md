@@ -66,7 +66,7 @@ Project Layout
 │   │   ├─ 03-ci-cd.yml
 │   │   ├─ 04-observability.yml
 │   │   └─ 05-databases.yml
-│   └─ roles/                   # common, k8s, cicd, observability, postgres_replication
+│   └─ roles/                   # common, k8s, cicd, observability, patroni_ha
 │
 ├─ python/                       # Python automation scripts & custom Ansible modules
 │   ├─ dynamic_inventory.py

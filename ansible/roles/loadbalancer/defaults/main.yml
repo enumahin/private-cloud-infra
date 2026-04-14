@@ -1,0 +1,8 @@
+---
+# Front HAProxy on `db-lb`: clients connect here; backends default to each DB node's Patroni HAProxy (:5000).
+lb_listen_port: 5000
+lb_backend_port: 5000
+
+# UFW: allow client CIDR to reach lb_listen_port (set false if UFW unused).
+lb_ufw_enabled: true
+lb_ufw_client_cidr: "192.168.0.0/16"

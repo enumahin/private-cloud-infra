@@ -217,7 +217,7 @@ ansible-playbook -i ansible/inventory.ini ansible/playbooks/05-databases.yml
 | Terraform: bridge doesn’t exist | Use `use_multi_az = false` and vmbr0, or create vmbr10/11/12. |
 | Ansible: unreachable | Fix `ansible_host` in inventory; ensure SSH (e.g. `ssh root@<ip>`). |
 | 02-k8s workers fail | Set `k8s_join_token` and `k8s_ca_cert_hash` in `group_vars/k8s.yml` after master init. |
-| 05-databases fails | Ensure `postgres_primary_ip` in `group_vars/databases.yml` matches db1’s IP. |
+| 05-databases fails | Ensure **`ansible_host`** for **db1–db3** matches Terraform; **UFW** allows **`postgres_replication_cidr`**; check **`journalctl -u etcd`** / **`journalctl -u patroni`**. |
 
 For more detail, see **DEPLOYMENT_CHECKLIST.md**.
 

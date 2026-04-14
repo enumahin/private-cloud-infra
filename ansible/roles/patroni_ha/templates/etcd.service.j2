@@ -1,0 +1,19 @@
+[Unit]
+Description=etcd key-value store (Patroni DCS)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Tarball etcd + User=etcd: Type=notify often fails (readiness / NOTIFY_SOCKET). Type=simple is reliable; use wait_for on :2379 after start.
+Type=simple
+User=etcd
+Group=etcd
+EnvironmentFile=/etc/etcd/etcd.env
+ExecStart=/usr/local/bin/etcd
+Restart=on-failure
+RestartSec=5s
+LimitNOFILE=65536
+TimeoutStartSec=120
+
+[Install]
+WantedBy=multi-user.target

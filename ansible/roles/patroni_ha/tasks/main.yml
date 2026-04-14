@@ -1,0 +1,39 @@
+---
+# Open DB/etcd/HAProxy ports before cluster services when UFW is already enabled (e.g. security_hardening before 05).
+- name: Firewall for etcd, Patroni REST, Postgres, HAProxy
+  ansible.builtin.import_tasks: firewall.yml
+
+- name: Optional destructive purge of etcd / Patroni data (lab rebuild)
+  when:
+    - patroni_purge_data | bool
+    - patroni_purge_data_confirm | bool
+  block:
+    - name: Stop Patroni and etcd
+      ansible.builtin.systemd:
+        name: "{{ item }}"
+        state: stopped
+      loop:
+        - patroni
+        - etcd
+      failed_when: false
+
+    - name: Remove etcd and Patroni data directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /var/lib/etcd
+        - "{{ patroni_postgresql_data_dir }}"
+      become: true
+
+- name: Install etcd and HAProxy packages / prereqs
+  ansible.builtin.import_tasks: etcd.yml
+
+- name: Apply etcd handler before Patroni starts
+  ansible.builtin.meta: flush_handlers
+
+- name: Install PostgreSQL server packages and Patroni
+  ansible.builtin.import_tasks: patroni.yml
+
+- name: Install HAProxy routing to Patroni primary
+  ansible.builtin.import_tasks: haproxy.yml

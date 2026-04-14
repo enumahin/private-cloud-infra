@@ -47,6 +47,7 @@ def build_inventory(terraform_dir: Path) -> dict:
     localstack_ip = _val(tf, "localstack_ip")
     db_by_az = _val(tf, "db_lxc_by_az", {})
     postgres_primary_ip = _val(tf, "postgres_primary_ip")
+    lb_ip = _val(tf, "lb_ip")
 
     hostvars = {}
     groups = {
@@ -58,6 +59,7 @@ def build_inventory(terraform_dir: Path) -> dict:
         "observability": {"hosts": []},
         "localstack": {"hosts": []},
         "databases": {"hosts": []},
+        "loadbalancer": {"hosts": []},
         # Capability groups mirror static inventory structure.
         "ingress": {"children": ["k8s_master"]},
         "storage": {"children": ["k8s_master"]},
@@ -118,9 +120,19 @@ def build_inventory(terraform_dir: Path) -> dict:
             groups["databases"]["hosts"].append(host)
             hostvars[host] = {"ansible_host": ip, "ansible_user": ssh_user, "az": az_key}
 
+    if lb_ip:
+        host = "db-lb"
+        groups["loadbalancer"]["hosts"].append(host)
+        hostvars[host] = {
+            "ansible_host": lb_ip,
+            "ansible_user": ssh_user,
+            "az": "az1",
+        }
+
     # Group vars from Terraform.
     groups["all"]["vars"] = {
         "postgres_primary_ip": postgres_primary_ip,
+        "lb_ip": lb_ip,
     }
 
     # Populate all.hosts from known hosts.

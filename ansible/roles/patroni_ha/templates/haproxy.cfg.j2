@@ -1,0 +1,37 @@
+# Managed by Ansible — patroni_ha (routes to current Patroni primary / replicas)
+global
+    log /dev/log local0
+    maxconn 4000
+    user haproxy
+    group haproxy
+    daemon
+
+defaults
+    log global
+    mode tcp
+    option tcplog
+    timeout connect 10s
+    timeout client 24h
+    timeout server 24h
+
+# Writes / admin: always the current primary (Patroni /primary health = HTTP 200 on port {{ patroni_restapi_port }})
+# Do not use on-marked-down shutdown-sessions: GitLab db:schema:load runs structure.sql in one multi-minute transaction;
+# brief health flaps would kill the session ("server closed the connection unexpectedly"). Looser inter/fall like outer db-lb.
+listen postgres_primary
+    bind *:{{ patroni_haproxy_write_port }}
+    mode tcp
+    option httpchk GET /primary
+    default-server inter 5s fall 6 rise 2
+{% for h in groups['databases'] | sort %}
+    server {{ h }} {{ hostvars[h].ansible_host }}:5432 check port {{ patroni_restapi_port }}
+{% endfor %}
+
+# Optional read pool (replicas only — Patroni /replica)
+listen postgres_replicas
+    bind *:{{ patroni_haproxy_read_port }}
+    mode tcp
+    option httpchk GET /replica
+    default-server inter 5s fall 6 rise 2
+{% for h in groups['databases'] | sort %}
+    server {{ h }} {{ hostvars[h].ansible_host }}:5432 check port {{ patroni_restapi_port }}
+{% endfor %}

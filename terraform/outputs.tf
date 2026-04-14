@@ -50,3 +50,8 @@ output "postgres_primary_ip" {
   description = "Primary DB IP for replication (db1 in az1)"
   value       = module.subnet.postgres_primary_ip
 }
+
+output "lb_ip" {
+  description = "Load-balancer LXC (HAProxy; starts with db1–db3:5000); use host:5000 for JDBC URLs"
+  value       = module.lb.lb_ip
+}

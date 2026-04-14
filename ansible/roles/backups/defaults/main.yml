@@ -2,9 +2,15 @@
 backup_root_dir: "/srv/backups"
 backup_retention_days: 7
 backup_postgres_enabled: true
+# When true, dump via local HAProxy (Patroni primary on port patroni_haproxy_write_port); needs patroni_postgres_superuser_password.
+backup_postgres_via_haproxy: false
+patroni_haproxy_write_port: 5000
+patroni_postgres_superuser_password: ""
 backup_gitlab_enabled: true
 backup_sonarqube_enabled: true
 backup_vault_enabled: true
+# Tar /srv/prometheus and /srv/grafana on observability hosts (Prometheus TSDB + Grafana local files).
+backup_observability_volumes_enabled: true
 backup_schedule_cron: "0 2 * * *"
 
 # Same pattern as role security_hardening: run dpkg --configure -a and apt-get -f install before apt installs.

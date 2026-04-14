@@ -1,0 +1,128 @@
+---
+- name: Install etcd dependencies
+  ansible.builtin.apt:
+    name:
+      - curl
+      - ca-certificates
+    state: present
+    update_cache: true
+
+- name: Ensure etcd group exists
+  ansible.builtin.group:
+    name: etcd
+    system: true
+    state: present
+
+- name: Ensure etcd user exists
+  ansible.builtin.user:
+    name: etcd
+    group: etcd
+    system: true
+    shell: /usr/sbin/nologin
+    home: /var/lib/etcd
+    create_home: false
+    state: present
+
+- name: Set etcd download facts
+  ansible.builtin.set_fact:
+    patroni_etcd_tarball: "etcd-v{{ patroni_etcd_version }}-linux-{{ patroni_etcd_arch }}.tar.gz"
+    patroni_etcd_url: >-
+      https://github.com/etcd-io/etcd/releases/download/v{{ patroni_etcd_version }}/etcd-v{{ patroni_etcd_version }}-linux-{{ patroni_etcd_arch }}.tar.gz
+
+- name: Download etcd release
+  ansible.builtin.get_url:
+    url: "{{ patroni_etcd_url }}"
+    dest: "/tmp/{{ patroni_etcd_tarball }}"
+    mode: "0644"
+    timeout: 120
+  register: patroni_etcd_download
+  until: patroni_etcd_download is succeeded
+  retries: 3
+  delay: 5
+
+- name: Extract etcd binaries
+  ansible.builtin.unarchive:
+    src: "/tmp/{{ patroni_etcd_tarball }}"
+    dest: /tmp
+    remote_src: true
+    creates: "/tmp/etcd-v{{ patroni_etcd_version }}-linux-{{ patroni_etcd_arch }}/etcd"
+
+- name: Install etcd and etcdctl to /usr/local/bin
+  ansible.builtin.copy:
+    src: "/tmp/etcd-v{{ patroni_etcd_version }}-linux-{{ patroni_etcd_arch }}/{{ item }}"
+    dest: "/usr/local/bin/{{ item }}"
+    remote_src: true
+    mode: "0755"
+  loop:
+    - etcd
+    - etcdctl
+
+- name: Ensure etcd config directory
+  ansible.builtin.file:
+    path: /etc/etcd
+    state: directory
+    mode: "0755"
+
+- name: Deploy etcd environment file
+  ansible.builtin.template:
+    src: etcd.env.j2
+    dest: /etc/etcd/etcd.env
+    mode: "0644"
+  notify: Restart etcd
+
+- name: Ensure etcd data directory
+  ansible.builtin.file:
+    path: /var/lib/etcd
+    state: directory
+    owner: etcd
+    group: etcd
+    mode: "0700"
+
+- name: Deploy etcd systemd unit
+  ansible.builtin.template:
+    src: etcd.service.j2
+    dest: /etc/systemd/system/etcd.service
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart etcd
+
+# Apply env/unit notifications before start+wait; otherwise Restart etcd runs after this entire file (and after main.yml wait_for).
+- name: Apply etcd config and systemd unit (handlers before first stable start)
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable and start etcd
+  ansible.builtin.systemd:
+    name: etcd
+    state: started
+    enabled: true
+    daemon_reload: true
+
+- name: Wait for local etcd client port
+  block:
+    - name: Wait for local etcd client port
+      ansible.builtin.wait_for:
+        host: "{{ patroni_etcd_wait_host | default(ansible_host) }}"
+        port: "{{ patroni_etcd_client_port | default(2379) | int }}"
+        timeout: "{{ patroni_etcd_wait_timeout | default(180) | int }}"
+  rescue:
+    - name: Collect etcd journal after wait failure
+      ansible.builtin.command: journalctl -u etcd -n 80 --no-pager
+      register: patroni_etcd_journal
+      changed_when: false
+    - name: Fail with etcd logs
+      ansible.builtin.fail:
+        msg: >-
+          etcd did not accept client connections on
+          {{ patroni_etcd_wait_host | default(ansible_host) }}:{{ patroni_etcd_client_port | default(2379) }}.
+          Check ETCD_* in /etc/etcd/etcd.env, permissions on /var/lib/etcd, and ports 2379/2380 (UFW).
+          Recent journal:
+          {{ patroni_etcd_journal.stdout | default('(no output)') }}
+
+- name: Wait for etcd client port on all database hosts (quorum formation)
+  ansible.builtin.wait_for:
+    host: "{{ hostvars[item].ansible_host }}"
+    port: "{{ patroni_etcd_client_port | default(2379) | int }}"
+    timeout: "{{ patroni_etcd_wait_timeout | default(180) | int }}"
+  loop: "{{ groups['databases'] }}"
+  run_once: true

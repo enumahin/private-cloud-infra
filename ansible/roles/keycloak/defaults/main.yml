@@ -13,9 +13,16 @@ keycloak_helm_extra_args: []
 keycloak_admin_user: "admin"
 # Override in group_vars / Vault for anything beyond a lab.
 keycloak_admin_password: "change-me-keycloak-admin"
-# Subchart PostgreSQL credentials (required when postgresql.enabled; chart may auto-generate if empty — we set explicitly for reproducible lab installs).
+# Subchart PostgreSQL credentials (bundled Postgres only; chart may auto-generate if empty — we set explicitly for reproducible lab installs).
 keycloak_postgres_admin_password: "change-me-keycloak-postgres"
 keycloak_postgres_password: "change-me-keycloak-db"
+
+# When apps_postgres_via_lb (group_vars/all.yml): external Patroni via lb_ip:postgres_apps_lb_port (playbooks/19-app-postgres-bootstrap.yml).
+keycloak_use_external_postgresql: "{{ apps_postgres_via_lb | default(false) }}"
+keycloak_external_database_host: "{{ lb_ip | default('') }}"
+keycloak_external_database_port: "{{ postgres_apps_lb_port | default(5000) }}"
+keycloak_external_db_name: keycloak
+keycloak_external_db_user: keycloak
 
 keycloak_ingress_enabled: false
 # Required when keycloak_ingress_enabled (e.g. keycloak.lab.local). Install ingress-nginx first (playbooks/07-ingress.yml).

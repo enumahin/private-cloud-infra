@@ -1,0 +1,8 @@
+---
+# Create Keycloak / GitLab / SonarQube databases on Patroni (via db-lb → db1–db3).
+# Run after: 05-databases.yml, 18-loadbalancer.yml. Requires Terraform output lb_ip.
+# Then (re)run: 03-ci-cd.yml, 17-keycloak.yml.
+- hosts: databases
+  become: true
+  roles:
+    - role: postgres_apps_bootstrap

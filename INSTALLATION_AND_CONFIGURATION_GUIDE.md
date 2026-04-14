@@ -126,9 +126,9 @@ Below, **“installs”** means package or container images; **“configures”*
 
 | Role | Installs / configures |
 |------|------------------------|
-| **postgres_replication** | **`postgresql-{{ version }}`**; **primary (`postgres_primary_host`):** replication role + password, **`pg_hba.conf`** replication line, **`postgresql.conf` `listen_addresses`** (default `*`), **UFW allow 5432** from **`postgres_replication_cidr`**, restart/reload as needed; **replicas:** stop cluster, wipe data dir, **`pg_basebackup`** from **`postgres_primary_ip`** ( **`become_user: postgres`** + `PGPASSWORD` — no `sudo -E` home issue), **`standby.signal` / primary_conninfo** via `-R`, start PostgreSQL. |
+| **patroni_ha** | **etcd** (3-member static cluster, one member per LXC); **Patroni** in a Python venv (`/opt/patroni/venv`) managing **`postgresql-{{ postgres_version }}`** with automatic failover; **HAProxy** on each node: **`postgres_primary`** on port **`patroni_haproxy_write_port`** (default **5000**) routes TCP to the **current** Patroni primary using HTTP health checks against Patroni REST (**`/primary`** on port **8008**); optional **`postgres_replicas`** on **`patroni_haproxy_read_port`** (**5001**). **UFW** allows **`postgres_replication_cidr`** to **2379/2380** (etcd), **8008** (Patroni REST), **5432**, and HAProxy ports. |
 
-**Order:** Primary tasks must run before replicas can clone; play serial/fork behavior means keep **`db1`** reachable first. Align **`postgres_primary_ip`** with Terraform/inventory.
+**Notes:** Clients that need the writable primary should use **`<any-db-host>:5000`** (or DNS round-robin). The legacy **`postgres_replication`** role (manual `pg_basebackup`) remains in **`roles/postgres_replication/`** for reference only. **Secrets:** set **`patroni_postgres_superuser_password`** and **`postgres_replication_password`** via Vault for production; **`10-backups.yml`** uses **`backup_postgres_via_haproxy`** + **`/root/.pgpass`** on database hosts when enabled in **`group_vars/databases.yml`**. **Destructive etcd/Patroni reset:** set both **`patroni_purge_data`** and **`patroni_purge_data_confirm`** (see **`roles/patroni_ha/defaults`**). **Pre-deploy:** see **ansible/README.md** → **Service notes** → **Patroni** (UFW order, masking check, **`wait_for`** on localhost).
 
 ---
 
@@ -186,7 +186,7 @@ Toggle pieces with **`backup_*_enabled`** in `group_vars/backups.yml`.
 |------|------------------------|
 | **security_hardening** | Apt repair options; optional **Python 3.10** alignment on Ubuntu 22.04; **ufw**, **fail2ban**, **auditd**; **SSH** (`PermitRootLogin`, `PasswordAuthentication`); **UFW** allow OpenSSH, **default deny** incoming; **fail2ban** sshd jail (Debian journal backend where needed); other hardening tasks in role. |
 
-**Warning:** Lock yourself out if SSH keys are wrong — test on one host first. **PostgreSQL primary** playbook opens **5432** for replication CIDR in **`postgres_replication`**; if you run **11** before **05**, run **05** again or ensure UFW rule exists.
+**Warning:** Lock yourself out if SSH keys are wrong — test on one host first. **`05-databases.yml`** opens **etcd**, **Patroni**, **Postgres**, and **HAProxy** ports for **`postgres_replication_cidr`** via **`patroni_ha`**; if you run **11** before **05**, run **05** again or ensure UFW rules exist.
 
 ---
 
@@ -241,9 +241,28 @@ Toggle pieces with **`backup_*_enabled`** in `group_vars/backups.yml`.
 | Role | Installs / configures |
 |------|------------------------|
 | **common**, **k8s** | `always`. |
-| **keycloak** | **Helm** (**Bitnami** `keycloak` chart); bundled **PostgreSQL** subchart; **values** from **`roles/keycloak/templates/keycloak-values.yaml.j2`** (admin + DB passwords, optional **Ingress** + **`ingressClassName: nginx`**). |
+| **keycloak** | **Helm** (**Bitnami** `keycloak` chart); **values** from **`roles/keycloak/templates/keycloak-values.yaml.j2`**. When **`apps_postgres_via_lb`** ( **`group_vars/all.yml`** ), **`postgresql.enabled: false`** and **`externalDatabase`** → **`lb_ip:5000`**. Otherwise bundled PostgreSQL subchart. Optional **Ingress** + **`ingressClassName: nginx`**. |
 
 **Recommended:** run **`07-ingress.yml`** first if **`keycloak_ingress_enabled`**; run **`08-storage.yml`** so the cluster has a **default StorageClass** for PostgreSQL PVCs.
+
+---
+
+### `18-loadbalancer.yml` — **hosts: `loadbalancer`**
+
+| Role | Installs / configures |
+|------|------------------------|
+| **common** | Base packages (Docker off via **`group_vars/loadbalancer.yml`**). |
+| **loadbalancer** | **HAProxy** listens on **`lb_listen_port`** (default **5000**); **`balance roundrobin`** with TCP checks to each **`databases`** host **`ansible_host:lb_backend_port`** (each node’s Patroni HAProxy). **UFW** allows **`lb_listen_port`** from **`lb_ufw_client_cidr`**. |
+
+**Requires:** **`terraform apply`** for **`module.lb`** (LXC **`db-lb`**); **`inventory/terraform_inventory.py`** reads **`lb_ip`**. Run **`05-databases.yml`** first so db1–db3 expose **:5000**. **App JDBC URL:** **`postgresql://user:pass@<lb_ip>:5000/db`** (use Terraform output **`lb_ip`**).
+
+### `19-app-postgres-bootstrap.yml` — **hosts: `databases`**
+
+| Role | Installs / configures |
+|------|------------------------|
+| **postgres_apps_bootstrap** | Creates **Keycloak** / **GitLab** / **SonarQube** databases and roles on Patroni. **Default:** connect via **`lb_ip:5000`** (outer db-lb). Set **`postgres_apps_bootstrap_use_lb_vip: false`** to use only the first DB node’s **`:5000`**. Requires **`community.postgresql`**. |
+
+**Order:** **`05-databases.yml`** → **`18-loadbalancer.yml`** → **`19-app-postgres-bootstrap.yml`** → **`03-ci-cd.yml`** / **`17-keycloak.yml`**. Set **`apps_postgres_via_lb: false`** in **`group_vars/all.yml`** to keep bundled DBs and embedded Sonar DB.
 
 ---
 
@@ -255,7 +274,8 @@ Toggle pieces with **`backup_*_enabled`** in `group_vars/backups.yml`.
 | **k8s** | Kubernetes apt, packages, containerd, kubeadm init/join, sysctl, optional labels. |
 | **cicd** | GitLab CE + SonarQube Docker. |
 | **observability** | Prometheus, Grafana, Vault container, Trivy. |
-| **postgres_replication** | PostgreSQL HA-style replica setup via `pg_basebackup`. |
+| **patroni_ha** | etcd + Patroni + HAProxy automatic failover on **`databases`**. Legacy **`postgres_replication`** (manual `pg_basebackup`) kept for reference. |
+| **loadbalancer** | Front HAProxy on **`db-lb`** to db1–db3 **:5000** (single stable IP for clients). |
 | **localstack** | LocalStack in Docker. |
 | **ingress** | ingress-nginx Helm. |
 | **storage** | NFS provisioner Helm + default StorageClass. |
@@ -266,8 +286,10 @@ Toggle pieces with **`backup_*_enabled`** in `group_vars/backups.yml`.
 | **app_deployments** | Argo CD Helm + demo app. |
 | **dns** | dnsmasq lab DNS. |
 | **logging** | Loki + Promtail (Helm). |
-| **keycloak** | Keycloak + PostgreSQL (Bitnami Helm). |
+| **keycloak** | Keycloak (Bitnami Helm); bundled Postgres or external via **`lb_ip`**. |
+| **postgres_apps_bootstrap** | App DB/users on Patroni through **`lb_ip`**. |
 | **registry_config** | GitLab Container Registry in `gitlab.rb` + reconfigure. |
+| **loadbalancer** | HAProxy on **`db-lb`** LXC; TCP balance to **db1–db3:5000** (Patroni front). |
 
 ---
 
@@ -275,16 +297,17 @@ Toggle pieces with **`backup_*_enabled`** in `group_vars/backups.yml`.
 
 1. **`01`** — Base OS + Docker on all hosts that need it.  
 2. **`02`** — Kubernetes cluster.  
-3. **`03`–`06`** — CI/CD, observability, databases, LocalStack (order can shift slightly; **databases** need network to primary).  
-4. **`07`**, **`08`** — Ingress, then storage (**set NFS vars first**).  
-5. **`16`** — GitLab registry (**after GitLab container exists**).  
-6. **`17`** — Keycloak (**after ingress + storage** if using Ingress/PVCs).  
-7. **`09`** — Vault ↔ K8s (**Vault must be reachable**).  
-8. **`14`**, **`15`** — DNS, logging.  
-9. **`10`** — Backups.  
-10. **`11`** — Hardening (**after** you are sure SSH access is safe).  
-11. **`13`** — Argo CD / sample apps.  
-12. **`12`** — OpenStack CLI (optional).
+3. **`03`–`06`** — CI/CD, observability, databases, LocalStack (order can shift slightly; **databases** need etcd/Patroni connectivity between db1–db3).  
+4. **`18`** — Load balancer LXC (**after `05`** and **`terraform apply`** creating module **`lb`**).  
+5. **`07`**, **`08`** — Ingress, then storage (**set NFS vars first**).  
+6. **`16`** — GitLab registry (**after GitLab container exists**).  
+7. **`17`** — Keycloak (**after ingress + storage** if using Ingress/PVCs).  
+8. **`09`** — Vault ↔ K8s (**Vault must be reachable**).  
+9. **`14`**, **`15`** — DNS, logging.  
+10. **`10`** — Backups.  
+11. **`11`** — Hardening (**after** you are sure SSH access is safe).  
+12. **`13`** — Argo CD / sample apps.  
+14. **`12`** — OpenStack CLI (optional).
 
 You can run the full loop (use **version sort** so `09` runs before `10`; plain glob order is not guaranteed):
 
@@ -310,8 +333,8 @@ For a subset, follow the numbered intent in §7 above.
 | GitLab **port 22** in use | **`gitlab_ssh_port: 2222`** + **`gitlab_shell_ssh_port`** in Omnibus env (**cicd** role). |
 | **`docker exec gitlab` — not running** | **`16-registry-config`**: **`docker start`**, wait, reconfigure; free disk on host. |
 | **`gitlab-ctl reconfigure` — Cinc already running** | Normal **queue**; wait; Ansible uses **async/poll** for long runs. |
-| PostgreSQL **replication timeout** | **`listen_addresses`**, **UFW 5432** from replication CIDR, **`postgres_primary_ip`**, network between AZs. |
-| **`lineinfile` `mode: preserve`** error | Older Ansible: **omit `mode`** on `lineinfile` (fixed in **postgres_replication** / **security_hardening**). |
+| PostgreSQL **Patroni / etcd** issues | **UFW** for **2379/2380/8008/5432/5000** from **`postgres_replication_cidr`**; **`journalctl -u patroni`**, **`journalctl -u etcd`**; **`patronictl -c /etc/patroni/patroni.yml list`**. |
+| **`lineinfile` `mode: preserve`** error | Older Ansible: **omit `mode`** on `lineinfile` (fixed in **security_hardening** and legacy **postgres_replication**). |
 
 ---
 

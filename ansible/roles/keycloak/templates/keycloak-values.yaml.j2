@@ -2,6 +2,16 @@ auth:
   adminUser: {{ keycloak_admin_user | to_json }}
   adminPassword: {{ keycloak_admin_password | to_json }}
 
+{% if keycloak_use_external_postgresql | bool %}
+postgresql:
+  enabled: false
+externalDatabase:
+  host: {{ keycloak_external_database_host | to_json }}
+  port: {{ keycloak_external_database_port | int }}
+  user: {{ keycloak_external_db_user | to_json }}
+  password: {{ keycloak_postgres_password | to_json }}
+  database: {{ keycloak_external_db_name | to_json }}
+{% else %}
 postgresql:
   enabled: true
   auth:
@@ -9,6 +19,7 @@ postgresql:
     username: bn_keycloak
     password: {{ keycloak_postgres_password | to_json }}
     database: bitnami_keycloak
+{% endif %}
 
 service:
   type: ClusterIP

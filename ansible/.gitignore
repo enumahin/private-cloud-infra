@@ -1,4 +1,6 @@
-# Ansible Vault password (see ansible.cfg vault_password_file)
+# Optional: control-node vault password file (use ANSIBLE_VAULT_PASSWORD_FILE; never commit)
 .vault_pass
+vault_pass
 
-ansible/group_vars/localstack_secret.yml
+# Optional: plaintext overrides alongside group_vars (never commit real secrets; prefer vault-encrypted *_secrets.yml)
+group_vars/*.local.yml

@@ -1,4 +1,16 @@
 ---
+- name: Install Go toolchain on CI/CD host
+  ansible.builtin.package:
+    name: "{{ cicd_go_packages }}"
+    state: present
+  when: cicd_install_go | default(true) | bool
+
+- name: Install Java toolchains on CI/CD host
+  ansible.builtin.package:
+    name: "{{ cicd_java_packages }}"
+    state: present
+  when: cicd_install_java | default(true) | bool
+
 - name: Create GitLab data directories
   file:
     path: "{{ item }}"
@@ -39,6 +51,127 @@
       http://127.0.0.1
       {%- endif %}
 
+- name: Fail when external GitLab DB enabled without lb_ip
+  ansible.builtin.fail:
+    msg: >-
+      apps_postgres_via_lb / GitLab external DB requires Terraform output lb_ip and playbooks/18-loadbalancer.yml
+      (and 19-app-postgres-bootstrap.yml). Or set apps_postgres_via_lb: false.
+  when:
+    - gitlab_use_external_postgresql | default(false) | bool
+    - (lb_ip | default('') | string | trim | length) == 0
+
+- name: Resolve GitLab db_host (single Patroni HAProxy vs db-lb VIP)
+  ansible.builtin.set_fact:
+    cicd_gitlab_db_host_resolved: >-
+      {{
+        (
+          hostvars[_cicd_gitlab_db_first]['ansible_host'] | trim
+          if (
+            (gitlab_external_db_use_single_patroni_haproxy | default(false) | bool)
+            and (_cicd_gitlab_db_first | default('') | trim | length) > 0
+            and (hostvars[_cicd_gitlab_db_first]['ansible_host'] | default('') | trim | length) > 0
+          )
+          else (lb_ip | default('') | trim)
+        )
+      }}
+  vars:
+    _cicd_gitlab_db_sorted: "{{ (groups['databases'] | default([])) | sort }}"
+    _cicd_gitlab_db_first: "{{ _cicd_gitlab_db_sorted[0] if ((_cicd_gitlab_db_sorted | length) > 0) else '' }}"
+  when: gitlab_use_external_postgresql | default(false) | bool
+
+- name: Build GITLAB_OMNIBUS_CONFIG (external_url + optional Patroni DB)
+  ansible.builtin.set_fact:
+    cicd_gitlab_omnibus_config_body: >-
+      external_url '{{ gitlab_external_url_effective }}';
+      gitlab_rails['gitlab_shell_ssh_port'] = {{ gitlab_ssh_port | int }}{% if gitlab_use_external_postgresql | default(false) | bool %};
+      postgresql['enable'] = false;
+      gitlab_rails['db_adapter'] = 'postgresql';
+      gitlab_rails['db_encoding'] = 'unicode';
+      gitlab_rails['db_host'] = '{{ cicd_gitlab_db_host_resolved }}';
+      gitlab_rails['db_port'] = {{ postgres_apps_lb_port | default(5000) | int }};
+      gitlab_rails['db_username'] = '{{ gitlab_external_db_user }}';
+      gitlab_rails['db_password'] = '{{ gitlab_external_db_password }}';
+      gitlab_rails['db_database'] = '{{ gitlab_external_db_name }}';
+      gitlab_rails['db_load_balancing'] = { 'hosts' => [] }{% endif %}
+  no_log: true
+
+- name: Fail when external Sonar DB enabled without lb_ip
+  ansible.builtin.fail:
+    msg: >-
+      apps_postgres_via_lb / Sonar external DB requires Terraform output lb_ip and playbooks/18-loadbalancer.yml
+      (and 19-app-postgres-bootstrap.yml). Or set apps_postgres_via_lb: false.
+  when:
+    - sonarqube_use_external_postgresql | default(false) | bool
+    - (lb_ip | default('') | string | trim | length) == 0
+
+- name: Build SonarQube JDBC env for external Postgres
+  ansible.builtin.set_fact:
+    cicd_sonar_jdbc_env: "{{ _sonar_jdbc if (sonarqube_use_external_postgresql | default(false) | bool) else {} }}"
+  vars:
+    _sonar_jdbc:
+      SONAR_JDBC_URL: "jdbc:postgresql://{{ lb_ip | trim }}:{{ postgres_apps_lb_port | default(5000) | int }}/{{ sonarqube_external_db_name }}"
+      SONAR_JDBC_USERNAME: "{{ sonarqube_external_db_user }}"
+      SONAR_JDBC_PASSWORD: "{{ sonarqube_external_db_password }}"
+  no_log: true
+
+- name: Build SonarQube runtime env (JDBC + JVM caps)
+  ansible.builtin.set_fact:
+    cicd_sonar_search_javaopts_effective: "{{ _sonar_search }}"
+    cicd_sonar_runtime_env: "{{ cicd_sonar_jdbc_env | combine(_sonar_jvm) }}"
+  vars:
+    _sonar_search: "{{ sonarqube_search_java_opts }}{{ (' ' + (cicd_sonar_es_search_javaopts_extra | default('') | trim)) if (cicd_sonar_es_search_javaopts_extra | default('') | trim | length) > 0 else '' }}"
+    _sonar_jvm:
+      SONAR_WEB_JAVAOPTS: "{{ sonarqube_web_java_opts }}"
+      SONAR_CE_JAVAOPTS: "{{ sonarqube_ce_java_opts }}"
+      SONAR_SEARCH_JAVAOPTS: "{{ _sonar_search }}"
+
+# Omnibus GITLAB_OMNIBUS_CONFIG is fixed at docker create time. If the container was created with Patroni db_host,
+# the docker CLI "already running → exit 0" path never recreates it — bundled mode would still connect to the LB/VIP.
+# Switching Patroni → bundled: remove container so it is recreated without db_host (embedded PostgreSQL).
+- name: Remove GitLab container if bundled PostgreSQL is desired but GITLAB_OMNIBUS_CONFIG still targets external DB
+  when:
+    - not (gitlab_use_external_postgresql | default(false) | bool)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export DOCKER_HOST="{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    export DOCKER_CONFIG=/var/lib/ansible-docker-isolated
+    NAME="gitlab"
+    if ! docker ps -a --format '{{ "{{" }}.Names{{ "}}" }}' 2>/dev/null | grep -qx "$NAME"; then
+      exit 0
+    fi
+    ENV_JSON=$(docker inspect "$NAME" --format '{{ "{{" }}json .Config.Env{{ "}}" }}' 2>/dev/null || echo '[]')
+    if echo "$ENV_JSON" | grep -qF "db_host"; then
+      docker rm -f "$NAME"
+    else
+      exit 0
+    fi
+  args:
+    executable: /bin/bash
+  register: cicd_gitlab_rm_external_env_for_bundled
+  changed_when: (cicd_gitlab_rm_external_env_for_bundled.stdout | default('') | trim | length) > 0
+
+# Switching bundled → Patroni: same early-exit issue; recreate when external is desired but env never had db_host.
+- name: Remove GitLab container if external PostgreSQL is enabled but GITLAB_OMNIBUS_CONFIG lacks db_host
+  when:
+    - gitlab_use_external_postgresql | default(false) | bool
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export DOCKER_HOST="{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    export DOCKER_CONFIG=/var/lib/ansible-docker-isolated
+    NAME="gitlab"
+    if ! docker ps -a --format '{{ "{{" }}.Names{{ "}}" }}' 2>/dev/null | grep -qx "$NAME"; then
+      exit 0
+    fi
+    ENV_JSON=$(docker inspect "$NAME" --format '{{ "{{" }}json .Config.Env{{ "}}" }}' 2>/dev/null || echo '[]')
+    if echo "$ENV_JSON" | grep -qF "db_host"; then
+      exit 0
+    fi
+    docker rm -f "$NAME"
+  args:
+    executable: /bin/bash
+  register: cicd_gitlab_rm_bundled_env_for_external
+  changed_when: (cicd_gitlab_rm_bundled_env_for_external.stdout | default('') | trim | length) > 0
+
 # Docker CLI uses the engine’s Unix socket directly — no Python docker-py (avoids urllib3 "http+docker" failures).
 - name: Run GitLab CE container (docker CLI)
   when: cicd_use_docker_cli | default(true) | bool
@@ -67,6 +200,7 @@
       --name "$NAME" \
       --restart always \
       --shm-size {{ gitlab_docker_shm_size | default('256m') }} \
+      --memory {{ gitlab_memory_limit }} \
       -p {{ gitlab_http_port | int }}:80 \
       -p {{ gitlab_https_port | int }}:443 \
       -p {{ gitlab_ssh_port | int }}:22 \
@@ -74,7 +208,7 @@
       -v "{{ gitlab_data_dir }}/config:/etc/gitlab" \
       -v "{{ gitlab_data_dir }}/logs:/var/log/gitlab" \
       -v "{{ gitlab_data_dir }}/data:/var/opt/gitlab" \
-      -e "GITLAB_OMNIBUS_CONFIG=external_url '{{ gitlab_external_url_effective }}'; gitlab_rails['gitlab_shell_ssh_port'] = {{ gitlab_ssh_port | int }}" \
+      -e "GITLAB_OMNIBUS_CONFIG={{ cicd_gitlab_omnibus_config_body }}" \
       "$IMAGE"
   args:
     executable: /bin/bash
@@ -96,11 +230,12 @@
     state: started
     restart_policy: always
     shm_size: "{{ gitlab_docker_shm_size | default('256m') }}"
+    memory: "{{ gitlab_memory_limit }}"
     tls: false
     validate_certs: false
     docker_host: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
     env:
-      GITLAB_OMNIBUS_CONFIG: "external_url '{{ gitlab_external_url_effective }}'; gitlab_rails['gitlab_shell_ssh_port'] = {{ gitlab_ssh_port | int }}"
+      GITLAB_OMNIBUS_CONFIG: "{{ cicd_gitlab_omnibus_config_body }}"
     published_ports:
       - "{{ gitlab_http_port }}:80"
       - "{{ gitlab_https_port }}:443"
@@ -142,22 +277,288 @@
     - cicd_wait_for_gitlab_config | default(true) | bool
     - cicd_gitlab_rb_for_patch.stat.exists | default(false)
 
-- name: Reconfigure GitLab after external_url change
+- name: Ensure external PostgreSQL settings in mounted gitlab.rb (existing volumes; Patroni)
+  ansible.builtin.blockinfile:
+    path: "{{ gitlab_data_dir }}/config/gitlab.rb"
+    marker: "# {mark} ANSIBLE MANAGED EXTERNAL POSTGRES"
+    block: |
+      postgresql['enable'] = false
+      gitlab_rails['db_adapter'] = 'postgresql'
+      gitlab_rails['db_encoding'] = 'unicode'
+      gitlab_rails['db_host'] = '{{ cicd_gitlab_db_host_resolved }}'
+      gitlab_rails['db_port'] = {{ postgres_apps_lb_port | default(5000) | int }}
+      gitlab_rails['db_username'] = '{{ gitlab_external_db_user }}'
+      gitlab_rails['db_password'] = '{{ gitlab_external_db_password }}'
+      gitlab_rails['db_database'] = '{{ gitlab_external_db_name }}'
+      gitlab_rails['db_load_balancing'] = { 'hosts' => [] }
+    mode: "0644"
+  register: cicd_gitlab_pg_block
+  when:
+    - gitlab_use_external_postgresql | default(false) | bool
+    - cicd_wait_for_gitlab_config | default(true) | bool
+    - cicd_gitlab_rb_for_patch.stat.exists | default(false)
+  no_log: true
+
+- name: Remove bundled PostgreSQL marker when using external Patroni
+  ansible.builtin.blockinfile:
+    path: "{{ gitlab_data_dir }}/config/gitlab.rb"
+    marker: "# {mark} ANSIBLE MANAGED BUNDLED POSTGRES"
+    state: absent
+  register: cicd_gitlab_pg_bundled_removed
+  when:
+    - gitlab_use_external_postgresql | default(false) | bool
+    - cicd_wait_for_gitlab_config | default(true) | bool
+    - cicd_gitlab_rb_for_patch.stat.exists | default(false)
+
+- name: Remove external PostgreSQL block from gitlab.rb (bundled PostgreSQL)
+  ansible.builtin.blockinfile:
+    path: "{{ gitlab_data_dir }}/config/gitlab.rb"
+    marker: "# {mark} ANSIBLE MANAGED EXTERNAL POSTGRES"
+    state: absent
+  register: cicd_gitlab_pg_external_removed
+  when:
+    - not (gitlab_use_external_postgresql | default(false) | bool)
+    - cicd_wait_for_gitlab_config | default(true) | bool
+    - cicd_gitlab_rb_for_patch.stat.exists | default(false)
+
+- name: Ensure bundled PostgreSQL enabled in gitlab.rb
+  ansible.builtin.blockinfile:
+    path: "{{ gitlab_data_dir }}/config/gitlab.rb"
+    marker: "# {mark} ANSIBLE MANAGED BUNDLED POSTGRES"
+    block: |
+      # Data directory on disk: /var/opt/gitlab/postgresql (bind mount {{ gitlab_data_dir }}/data)
+      postgresql['enable'] = true
+    mode: "0644"
+  register: cicd_gitlab_pg_bundled_block
+  when:
+    - not (gitlab_use_external_postgresql | default(false) | bool)
+    - cicd_wait_for_gitlab_config | default(true) | bool
+    - cicd_gitlab_rb_for_patch.stat.exists | default(false)
+
+# Hand-edits or old blockinfile markers can leave gitlab_rails['db_*'] / postgresql['enable'] = false on disk; bundled
+# mode would still try the LB/VIP on reconfigure until these lines are gone.
+- name: Remove orphan external DB lines from gitlab.rb when using bundled PostgreSQL
+  ansible.builtin.lineinfile:
+    path: "{{ gitlab_data_dir }}/config/gitlab.rb"
+    regexp: "{{ item }}"
+    state: absent
+  loop:
+    - '^\s*gitlab_rails\[''db_host''\]\s*.*'
+    - '^\s*gitlab_rails\[''db_port''\]\s*.*'
+    - '^\s*gitlab_rails\[''db_username''\]\s*.*'
+    - '^\s*gitlab_rails\[''db_password''\]\s*.*'
+    - '^\s*gitlab_rails\[''db_database''\]\s*.*'
+    - '^\s*gitlab_rails\[''db_adapter''\]\s*.*'
+    - '^\s*gitlab_rails\[''db_encoding''\]\s*.*'
+    - '^\s*gitlab_rails\[''db_load_balancing''\]\s*.*'
+    - '^\s*postgresql\[''enable''\]\s*=\s*false\s*$'
+  register: cicd_gitlab_rb_bundled_orphans
+  when:
+    - not (gitlab_use_external_postgresql | default(false) | bool)
+    - cicd_wait_for_gitlab_config | default(true) | bool
+    - cicd_gitlab_rb_for_patch.stat.exists | default(false)
+
+- name: Reconfigure GitLab Omnibus when gitlab.rb changed (or force)
+  when: >
+    (
+      cicd_gitlab_ext_line is defined
+      and not (cicd_gitlab_ext_line.skipped | default(false))
+      and (cicd_gitlab_ext_line is changed)
+    )
+    or (
+      cicd_gitlab_pg_block is defined
+      and not (cicd_gitlab_pg_block.skipped | default(false))
+      and (cicd_gitlab_pg_block is changed)
+    )
+    or (
+      cicd_gitlab_pg_external_removed is defined
+      and not (cicd_gitlab_pg_external_removed.skipped | default(false))
+      and (cicd_gitlab_pg_external_removed is changed)
+    )
+    or (
+      cicd_gitlab_pg_bundled_block is defined
+      and not (cicd_gitlab_pg_bundled_block.skipped | default(false))
+      and (cicd_gitlab_pg_bundled_block is changed)
+    )
+    or (
+      cicd_gitlab_pg_bundled_removed is defined
+      and not (cicd_gitlab_pg_bundled_removed.skipped | default(false))
+      and (cicd_gitlab_pg_bundled_removed is changed)
+    )
+    or (
+      cicd_gitlab_rm_external_env_for_bundled is defined
+      and not (cicd_gitlab_rm_external_env_for_bundled.skipped | default(false))
+      and (cicd_gitlab_rm_external_env_for_bundled is changed)
+    )
+    or (
+      cicd_gitlab_rm_bundled_env_for_external is defined
+      and not (cicd_gitlab_rm_bundled_env_for_external.skipped | default(false))
+      and (cicd_gitlab_rm_bundled_env_for_external is changed)
+    )
+    or (
+      cicd_gitlab_rb_bundled_orphans is defined
+      and not (cicd_gitlab_rb_bundled_orphans.skipped | default(false))
+      and (cicd_gitlab_rb_bundled_orphans is changed)
+    )
+    or (
+      (cicd_gitlab_force_reconfigure | default(false) | bool)
+      and (cicd_wait_for_gitlab_config | default(true) | bool)
+      and (cicd_gitlab_rb_for_patch.stat.exists | default(false))
+    )
+  block:
+    - name: Wait until no in-flight cinc-client in GitLab container
+      ansible.builtin.shell: |
+        {% raw %}
+        # pgrep -f cinc-client matches pgrep; use ps|grep with [c] so grep does not match itself.
+        docker exec gitlab sh -c 'ps auxww 2>/dev/null | grep -q "[c]inc-client" && exit 1 || exit 0'
+        {% endraw %}
+      register: cicd_gitlab_cinc_clear
+      until: cicd_gitlab_cinc_clear.rc == 0
+      retries: "{{ cicd_gitlab_wait_cinc_retries | default(480) | int }}"
+      delay: "{{ cicd_gitlab_wait_cinc_delay_seconds | default(15) | int }}"
+      changed_when: false
+      environment:
+        DOCKER_CONFIG: /var/lib/ansible-docker-isolated
+        DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+      when: cicd_gitlab_wait_for_cinc_before_reconfigure | default(true) | bool
+
+    - name: Reconfigure GitLab after gitlab.rb change
+      ansible.builtin.command:
+        argv:
+          - docker
+          - exec
+          - gitlab
+          - gitlab-ctl
+          - reconfigure
+      environment:
+        DOCKER_CONFIG: /var/lib/ansible-docker-isolated
+        DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+      async: 7200
+      poll: 30
+
+# Bootstrap only CREATE DATABASE; without migrations, Puma fails with PG::UndefinedTable (application_settings).
+- name: Wait for GitLab container to accept docker exec
   ansible.builtin.command:
     argv:
       - docker
       - exec
       - gitlab
-      - gitlab-ctl
-      - reconfigure
+      - hostname
+  environment:
+    DOCKER_CONFIG: /var/lib/ansible-docker-isolated
+    DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+  register: cicd_gitlab_exec_ready
+  until: cicd_gitlab_exec_ready.rc == 0
+  retries: 36
+  delay: 10
+  when:
+    - gitlab_use_external_postgresql | default(false) | bool
+    - cicd_gitlab_run_external_db_migrate | default(true) | bool
+  changed_when: false
+
+- name: Run GitLab DB migrations (external PostgreSQL)
+  ansible.builtin.shell: |
+    set -u
+    MAX={{ cicd_gitlab_db_migrate_max_attempts | default(5) | int }}
+    DELAY={{ cicd_gitlab_db_migrate_retry_delay_seconds | default(120) | int }}
+    attempt=1
+    while [ "$attempt" -le "$MAX" ]; do
+      if docker exec gitlab gitlab-rake db:migrate; then
+        exit 0
+      fi
+      if [ "$attempt" -eq "$MAX" ]; then
+        echo "gitlab-rake db:migrate failed after ${MAX} attempts" >&2
+        exit 1
+      fi
+      echo "db:migrate failed (attempt ${attempt}/${MAX}); retrying in ${DELAY}s..." >&2
+      attempt=$((attempt + 1))
+      sleep "$DELAY"
+    done
+    exit 1
+  args:
+    executable: /bin/bash
   environment:
     DOCKER_CONFIG: /var/lib/ansible-docker-isolated
     DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
   when:
-    - not (cicd_gitlab_ext_line.skipped | default(false))
-    - cicd_gitlab_ext_line is changed
-  async: 7200
+    - gitlab_use_external_postgresql | default(false) | bool
+    - cicd_gitlab_run_external_db_migrate | default(true) | bool
+  register: cicd_gitlab_db_migrate
+  changed_when: true
+  async: 28800
   poll: 30
+
+# Embedded ES can stay RED (no_shard_available) after JDBC switch or when disk is below ES watermarks — rebuild indices.
+- name: Reset SonarQube Elasticsearch data directories (optional recovery)
+  when:
+    - run_sonarqube | default(true) | bool
+    - cicd_sonar_reset_elasticsearch_data | default(false) | bool
+  block:
+    - name: Stop SonarQube container
+      ansible.builtin.command:
+        argv:
+          - docker
+          - stop
+          - sonarqube
+      environment:
+        DOCKER_CONFIG: /var/lib/ansible-docker-isolated
+        DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+      register: cicd_sonar_es_reset_stop
+      failed_when: false
+      changed_when: cicd_sonar_es_reset_stop.rc == 0
+
+    - name: Remove SonarQube es7/es8 index directories on host volume
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ sonarqube_data_dir }}/data/es8"
+        - "{{ sonarqube_data_dir }}/data/es7"
+
+# Switching JDBC → embedded: remove container so it is recreated without SONAR_JDBC_* (embedded H2 uses /opt/sonarqube/data on the volume).
+- name: Remove SonarQube container if embedded DB is desired but JDBC env is still present
+  when:
+    - run_sonarqube | default(true) | bool
+    - not (sonarqube_use_external_postgresql | default(false) | bool)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export DOCKER_HOST="{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    export DOCKER_CONFIG=/var/lib/ansible-docker-isolated
+    NAME="sonarqube"
+    if ! docker ps -a --format '{{ "{{" }}.Names{{ "}}" }}' 2>/dev/null | grep -qx "$NAME"; then
+      exit 0
+    fi
+    if docker inspect "$NAME" --format '{{ "{{" }}json .Config.Env{{ "}}" }}' 2>/dev/null | grep -q SONAR_JDBC_URL; then
+      docker rm -f "$NAME"
+    else
+      exit 0
+    fi
+  args:
+    executable: /bin/bash
+  register: cicd_sonar_remove_jdbc_for_embedded
+  changed_when: (cicd_sonar_remove_jdbc_for_embedded.stdout | default('') | trim | length) > 0
+
+# Old sonarqube container may still run without SONAR_JDBC_*; the docker CLI block would then exit 0 and never recreate.
+- name: Remove SonarQube container if external Postgres is enabled but JDBC env is missing
+  when:
+    - run_sonarqube | default(true) | bool
+    - sonarqube_use_external_postgresql | default(false) | bool
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export DOCKER_HOST="{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    export DOCKER_CONFIG=/var/lib/ansible-docker-isolated
+    NAME="sonarqube"
+    if ! docker ps -a --format '{{ "{{" }}.Names{{ "}}" }}' 2>/dev/null | grep -qx "$NAME"; then
+      exit 0
+    fi
+    if docker inspect "$NAME" --format '{{ "{{" }}json .Config.Env{{ "}}" }}' 2>/dev/null | grep -q SONAR_JDBC_URL; then
+      exit 0
+    fi
+    docker rm -f "$NAME"
+  args:
+    executable: /bin/bash
+  register: cicd_sonar_remove_stale
+  changed_when: (cicd_sonar_remove_stale.stdout | default('') | trim | length) > 0
 
 - name: Run SonarQube container (docker CLI)
   when:
@@ -193,10 +594,19 @@
     docker run -d \
       --name "$NAME" \
       --restart always \
+      --memory {{ sonarqube_memory_limit }} \
       -p {{ sonarqube_port | int }}:9000 \
       -v "{{ sonarqube_data_dir }}/data:/opt/sonarqube/data" \
       -v "{{ sonarqube_data_dir }}/logs:/opt/sonarqube/logs" \
       -v "{{ sonarqube_data_dir }}/extensions:/opt/sonarqube/extensions" \
+      -e "SONAR_WEB_JAVAOPTS={{ sonarqube_web_java_opts }}" \
+      -e "SONAR_CE_JAVAOPTS={{ sonarqube_ce_java_opts }}" \
+      -e "SONAR_SEARCH_JAVAOPTS={{ cicd_sonar_search_javaopts_effective }}" \
+    {% if sonarqube_use_external_postgresql | default(false) | bool %}
+      -e "SONAR_JDBC_URL=jdbc:postgresql://{{ lb_ip }}:{{ postgres_apps_lb_port | default(5000) | int }}/{{ sonarqube_external_db_name }}" \
+      -e "SONAR_JDBC_USERNAME={{ sonarqube_external_db_user }}" \
+      -e "SONAR_JDBC_PASSWORD={{ sonarqube_external_db_password }}" \
+    {% endif %}
       "$IMAGE"
   args:
     executable: /bin/bash
@@ -206,6 +616,7 @@
       (cicd_sonar_docker_cli.stdout | default('') | trim | length) > 0
       or (cicd_sonar_docker_cli.stderr | default('') | trim | length) > 0
     )
+  no_log: "{{ sonarqube_use_external_postgresql | default(false) | bool }}"
 
 - name: Run SonarQube container (community.docker)
   when:
@@ -219,6 +630,7 @@
     image: "{{ sonarqube_image }}"
     state: started
     restart_policy: always
+    memory: "{{ sonarqube_memory_limit }}"
     tls: false
     validate_certs: false
     docker_host: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
@@ -228,3 +640,5 @@
       - "{{ sonarqube_data_dir }}/data:/opt/sonarqube/data"
       - "{{ sonarqube_data_dir }}/logs:/opt/sonarqube/logs"
       - "{{ sonarqube_data_dir }}/extensions:/opt/sonarqube/extensions"
+    env: "{{ cicd_sonar_runtime_env }}"
+  no_log: "{{ sonarqube_use_external_postgresql | default(false) | bool }}"

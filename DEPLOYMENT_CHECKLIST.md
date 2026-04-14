@@ -79,9 +79,9 @@ Complete these before running Terraform and Ansible.
 
 1. Create `terraform.tfvars` with Proxmox credentials and, if needed, `use_multi_az = false` and node IPs in your subnet.
 2. `cd terraform && terraform init && terraform plan && terraform apply`
-3. Wait for VMs/LXCs to boot; note LXC IDs for db1/db2/db3.
-4. Update `ansible/inventory.ini` with actual IPs from Terraform (or use dynamic inventory).
-5. Run Ansible: `01-setup.yml` → `02-k8s.yml` (master first, then add token/hash and run for workers) → `03-ci-cd.yml` → `04-observability.yml` → `05-databases.yml`.
+3. Wait for VMs/LXCs to boot; note LXC IDs for db1/db2/db3 and **`db-lb`** (module **`lb`**).
+4. Update `ansible/inventory.ini` with actual IPs from Terraform (or use dynamic inventory); set **`db-lb`** to **`terraform output lb_ip`** if using the load balancer LXC.
+5. Run Ansible: `01-setup.yml` → `02-k8s.yml` (master first, then add token/hash and run for workers) → `04-observability.yml` → `05-databases.yml` → **`18-loadbalancer.yml`** (Terraform **`lb_ip`**) → **`19-app-postgres-bootstrap.yml`** when **`apps_postgres_via_lb`** (default) → **`03-ci-cd.yml`** → **`17-keycloak.yml`** and other app playbooks as needed.
 6. Update Go CLI LXC IDs and build; optionally run `lab db status` and `lab replication check`.
 7. When the cluster is ready, install ArgoCD and point it at `gitops/` (update repo URL first).
 

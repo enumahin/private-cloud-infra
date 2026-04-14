@@ -4,6 +4,39 @@
   ansible.builtin.include_tasks:
     file: "{{ role_path }}/../common/tasks/docker_socket_ready.yml"
 
+- name: Fail when Grafana external PostgreSQL is enabled without lb_ip
+  ansible.builtin.fail:
+    msg: >-
+      Grafana → Patroni requires Terraform output lb_ip (or set lb_ip in inventory) and playbooks 18-loadbalancer.yml
+      plus 19-app-postgres-bootstrap.yml. Or set observability_grafana_use_external_postgresql: false.
+  when:
+    - observability_grafana_use_external_postgresql | bool
+    - (lb_ip | default('') | string | trim | length) == 0
+
+- name: Ensure Prometheus and Grafana host data directories (bind-mounts survive container recreation)
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.group }}"
+    mode: "0755"
+  loop:
+    - { path: "{{ observability_prometheus_data_dir }}", owner: "65534", group: "65534" }
+    - { path: "{{ observability_grafana_data_dir }}", owner: "472", group: "472" }
+
+- name: Build Grafana container env for community.docker (PostgreSQL via db-lb when enabled)
+  ansible.builtin.set_fact:
+    observability_grafana_container_env:
+      GF_DATABASE_TYPE: postgres
+      GF_DATABASE_HOST: "{{ lb_ip | default('') | trim }}"
+      GF_DATABASE_PORT: "{{ postgres_apps_lb_port | default(5000) | int | string }}"
+      GF_DATABASE_NAME: "{{ grafana_external_db_name }}"
+      GF_DATABASE_USER: "{{ grafana_external_db_user }}"
+      GF_DATABASE_PASSWORD: "{{ grafana_external_db_password }}"
+      GF_DATABASE_SSL_MODE: disable
+  when: observability_grafana_use_external_postgresql | bool
+  no_log: true
+
 # --- Prometheus (docker CLI avoids Python docker-py / http+docker) ---
 - name: Run Prometheus container (docker CLI)
   when: observability_use_docker_cli | default(true) | bool
@@ -32,6 +65,7 @@
       --name "$NAME" \
       --restart always \
       -p {{ prometheus_port | int }}:9090 \
+      -v "{{ observability_prometheus_data_dir }}:/prometheus" \
       "$IMAGE"
   args:
     executable: /bin/bash
@@ -57,6 +91,8 @@
     docker_host: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
     published_ports:
       - "{{ prometheus_port }}:9090"
+    volumes:
+      - "{{ observability_prometheus_data_dir }}:/prometheus"
 
 # --- Grafana ---
 - name: Run Grafana container (docker CLI)
@@ -86,6 +122,16 @@
       --name "$NAME" \
       --restart always \
       -p {{ grafana_port | int }}:3000 \
+      -v "{{ observability_grafana_data_dir }}:/var/lib/grafana" \
+    {% if observability_grafana_use_external_postgresql | bool %}
+      -e "GF_DATABASE_TYPE=postgres" \
+      -e "GF_DATABASE_HOST={{ lb_ip | trim }}" \
+      -e "GF_DATABASE_PORT={{ postgres_apps_lb_port | default(5000) | int }}" \
+      -e "GF_DATABASE_NAME={{ grafana_external_db_name }}" \
+      -e "GF_DATABASE_USER={{ grafana_external_db_user }}" \
+      -e "GF_DATABASE_PASSWORD={{ grafana_external_db_password }}" \
+      -e "GF_DATABASE_SSL_MODE=disable" \
+    {% endif %}
       "$IMAGE"
   args:
     executable: /bin/bash
@@ -95,6 +141,7 @@
       (observability_grafana_docker_cli.stdout | default('') | trim | length) > 0
       or (observability_grafana_docker_cli.stderr | default('') | trim | length) > 0
     )
+  no_log: "{{ observability_grafana_use_external_postgresql | bool }}"
 
 - name: Run Grafana container (community.docker)
   when: not (observability_use_docker_cli | default(true) | bool)
@@ -111,6 +158,10 @@
     docker_host: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
     published_ports:
       - "{{ grafana_port }}:3000"
+    volumes:
+      - "{{ observability_grafana_data_dir }}:/var/lib/grafana"
+    env: "{{ observability_grafana_container_env if (observability_grafana_use_external_postgresql | bool) else omit }}"
+  no_log: "{{ observability_grafana_use_external_postgresql | bool }}"
 
 # --- Vault (lab dev) ---
 - name: Run Vault container — lab dev (docker CLI)

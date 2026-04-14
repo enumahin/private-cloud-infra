@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p "{{ backup_root_dir }}/postgres"
+{% if backup_postgres_via_haproxy | default(false) | bool %}
+export PGHOST=127.0.0.1
+export PGPORT="{{ patroni_haproxy_write_port | default(5000) }}"
+{% endif %}
+pg_dumpall -U postgres > "{{ backup_root_dir }}/postgres/all-$(date +%F-%H%M).sql"

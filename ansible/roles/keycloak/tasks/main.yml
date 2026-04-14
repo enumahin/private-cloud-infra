@@ -16,6 +16,15 @@
     - keycloak_ingress_enabled | bool
     - (keycloak_ingress_hostname | default('') | trim | length) == 0
 
+- name: Fail when external Postgres enabled without lb_ip
+  ansible.builtin.fail:
+    msg: >-
+      apps_postgres_via_lb / Keycloak external DB requires Terraform output lb_ip and playbooks/18-loadbalancer.yml
+      (and 19-app-postgres-bootstrap.yml). Or set apps_postgres_via_lb: false.
+  when:
+    - keycloak_use_external_postgresql | bool
+    - (lb_ip | default('') | string | trim | length) == 0
+
 - name: Ensure Helm is installed
   ansible.builtin.shell: |
     set -euo pipefail

@@ -5,6 +5,7 @@ This Terraform stack is organized as a composable module set for a Proxmox-based
 - `module "vpc"`: Computes effective per-AZ bridge and gateway settings.
 - `module "subnet"`: Normalizes host IP outputs for inventory and service wiring.
 - `module "database"`: Creates database LXCs (`db1`, `db2`, `db3`) across AZs.
+- `module "lb"`: Small LXC **`db-lb`** (hostname) with a static IP for the Ansible **`loadbalancer`** role; starts as front HAProxy to db1–db3 **:5000**, expandable for more services in Ansible.
 - `module "instance"`: Creates VM workloads (`k8s-master`, workers, `ci-cd`, `observability`).
 
 ## Layout
@@ -19,6 +20,7 @@ terraform/
     vpc/
     subnet/
     database/
+    lb/
     instance/
 ```
 
@@ -29,7 +31,8 @@ The root module (`terraform/main.tf`) wires the modules in this order:
 1. `vpc` computes effective AZ networking.
 2. `subnet` computes canonical/raw IP outputs.
 3. `database` creates LXC database nodes using `vpc.az_nets`.
-4. `instance` creates VM nodes using `vpc.az_nets` and depends on `database`.
+4. `lb` creates the **`db-lb`** LXC using `vpc.az_nets` and depends on `database`.
+5. `instance` creates VM nodes using `vpc.az_nets` and depends on `database`.
 
 ## Module Contracts
 
@@ -62,6 +65,13 @@ The root module (`terraform/main.tf`) wires the modules in this order:
 - **Resources**: `proxmox_lxc.db1`, `proxmox_lxc.db2`, `proxmox_lxc.db3`
 - **Outputs**: `db1_lxc_id`, `db2_lxc_id`, `db3_lxc_id`
 
+### `lb`
+
+- **Inputs**: `target_node`, `ubuntu_template`, `lxc_password`, `lxc_create_timeout`, `az_nets`, `lb_ip`, `lb_az`, `lb_cores`, `lb_ram`, `lb_disk`
+- **Provider**: `versions.tf` pins **`telmate/proxmox`** (same as **`database`** / **`instance`**); required so Terraform does not default to `hashicorp/proxmox`.
+- **Resources**: `proxmox_lxc.lb` (container hostname **`db-lb`**)
+- **Outputs**: `lb_lxc_id`, `lb_ip` (no CIDR; for Ansible **`ansible_host`**)
+
 ### `instance`
 
 - **Inputs**: `target_node`, `vm_template`, `vm_storage`, sizing variables, and `az_nets`
@@ -89,7 +99,7 @@ terraform apply
 
 ## Ansible integration
 
-- **`ansible/inventory/terraform_inventory.py`** uses **`terraform -chdir=<dir> output -json`** (default `../terraform`, override with **`TF_DIR`**). Host names (e.g. `k8s-master`, `observability-vm`) and IPs feed **`ansible_host`** and group membership.
+- **`ansible/inventory/terraform_inventory.py`** uses **`terraform -chdir=<dir> output -json`** (default `../terraform`, override with **`TF_DIR`**). Host names (e.g. `k8s-master`, `observability-vm`, **`db-lb`**) and IPs feed **`ansible_host`** and group membership. Output **`lb_ip`** registers host **`db-lb`** in group **`loadbalancer`** and sets **`all` var `lb_ip`**.
 - **`group_vars`** under `ansible/group_vars/` (often via a symlink from `ansible/inventory/group_vars`) templates several values from those hosts—e.g. **`k8s`** uses **`k8s_master`**’s IP for the Kubernetes API advertise address; **`vault_k8s`** builds **`vault_address`** from **`observability-vm`**.
 - Ensure **`k8s_master_ip`** (and networking) allow **every worker** to reach the API on **TCP 6443** at the address Ansible will use (see `ansible/group_vars/k8s.yml`). Multi-AZ routing must match your design (single VIP, routed subnets, or one reachable control-plane IP).
 

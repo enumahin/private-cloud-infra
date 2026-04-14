@@ -1,6 +1,8 @@
 ---
+# PostgreSQL HA: etcd (DCS) + Patroni + HAProxy on db1–db3.
+# Legacy streaming replication (postgres_replication role) removed — see roles/postgres_replication/ for reference.
 - hosts: databases
   become: true
   roles:
     - common
-    - postgres_replication
+    - patroni_ha

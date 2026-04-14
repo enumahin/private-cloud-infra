@@ -1,0 +1,8 @@
+---
+# Load balancer LXC (Terraform: module lb) — run after 05-databases.yml
+# so db1–db3 expose Patroni HAProxy on :5000 first. Extend role for more frontends later.
+- hosts: loadbalancer
+  become: true
+  roles:
+    - common
+    - loadbalancer

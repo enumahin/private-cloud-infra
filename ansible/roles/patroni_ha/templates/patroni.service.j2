@@ -1,0 +1,19 @@
+[Unit]
+Description=Patroni (PostgreSQL HA)
+After=network-online.target etcd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=postgres
+Group=postgres
+ExecStart={{ patroni_venv_dir }}/bin/patroni {{ patroni_config_path }}
+Restart=on-failure
+RestartSec=10s
+KillMode=mixed
+KillSignal=SIGTERM
+TimeoutSec=300
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

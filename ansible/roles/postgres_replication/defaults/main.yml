@@ -1,6 +1,6 @@
 ---
 # Default variables for PostgreSQL replication role
-postgres_version: "14"
+postgres_version: "16"
 
 # Primary database host identification
 postgres_primary_host: "db1"

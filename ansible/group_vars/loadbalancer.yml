@@ -1,0 +1,6 @@
+---
+# Small LXC: only HAProxy in front of db1–db3 — no Docker.
+common_install_docker: false
+
+security_repair_mixed_python310: true
+security_hardening_packages_audit: []

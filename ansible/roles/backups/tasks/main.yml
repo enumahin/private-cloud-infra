@@ -61,15 +61,21 @@
     state: directory
     mode: "0750"
 
+- name: Install root .pgpass for postgres backup via HAProxy (Patroni)
+  ansible.builtin.template:
+    src: pgpass.j2
+    dest: /root/.pgpass
+    mode: "0600"
+  when:
+    - backup_postgres_enabled | bool
+    - backup_postgres_via_haproxy | default(false) | bool
+    - (patroni_postgres_superuser_password | default('', true) | length) > 0
+
 - name: Install database backup script
-  copy:
+  ansible.builtin.template:
+    src: backup-postgres.sh.j2
     dest: /usr/local/bin/backup-postgres.sh
     mode: "0750"
-    content: |
-      #!/usr/bin/env bash
-      set -euo pipefail
-      mkdir -p "{{ backup_root_dir }}/postgres"
-      pg_dumpall -U postgres > "{{ backup_root_dir }}/postgres/all-$(date +%F-%H%M).sql"
   when: backup_postgres_enabled | bool
 
 - name: Install GitLab backup script
@@ -106,6 +112,25 @@
       tar -czf "{{ backup_root_dir }}/vault/vault-$(date +%F-%H%M).tgz" /var/lib/vault || true
   when: backup_vault_enabled | bool
 
+- name: Install observability bind-mount backup script (Prometheus TSDB + Grafana local data)
+  ansible.builtin.copy:
+    dest: /usr/local/bin/backup-observability-volumes.sh
+    mode: "0750"
+    content: |
+      #!/usr/bin/env bash
+      set -euo pipefail
+      mkdir -p "{{ backup_root_dir }}/observability-volumes"
+      TS=$(date +%F-%H%M)
+      if [ -d /srv/prometheus/data ]; then
+        tar -czf "{{ backup_root_dir }}/observability-volumes/prometheus-${TS}.tgz" -C /srv prometheus
+      fi
+      if [ -d /srv/grafana/data ]; then
+        tar -czf "{{ backup_root_dir }}/observability-volumes/grafana-local-${TS}.tgz" -C /srv grafana
+      fi
+  when:
+    - backup_observability_volumes_enabled | bool
+    - "'observability' in (group_names | default([]))"
+
 - name: Configure backup cron jobs
   cron:
     name: "{{ item.name }}"
@@ -117,6 +142,25 @@
     - { name: "Postgres backup", minute: "0", hour: "2", job: "/usr/local/bin/backup-postgres.sh" }
     - { name: "GitLab backup", minute: "20", hour: "2", job: "/usr/local/bin/backup-gitlab.sh" }
     - { name: "Vault backup", minute: "40", hour: "2", job: "/usr/local/bin/backup-vault.sh" }
+
+- name: Configure observability volume backup cron (observability hosts only)
+  cron:
+    name: "Observability volume backup"
+    minute: "10"
+    hour: "2"
+    user: root
+    job: /usr/local/bin/backup-observability-volumes.sh
+  when:
+    - backup_observability_volumes_enabled | bool
+    - "'observability' in (group_names | default([]))"
+
+- name: Remove observability volume backup cron when disabled
+  cron:
+    name: "Observability volume backup"
+    state: absent
+  when:
+    - not (backup_observability_volumes_enabled | bool)
+    - "'observability' in (group_names | default([]))"
 
 - name: Configure SonarQube backup cron
   cron:

@@ -4,8 +4,19 @@ observability_use_docker_cli: true
 
 prometheus_image: "prom/prometheus:latest"
 prometheus_port: 9090
+# TSDB is not PostgreSQL — persist the Prometheus data directory on the VM (official image uses /prometheus).
+observability_prometheus_data_dir: "/srv/prometheus/data"
+
 grafana_image: "grafana/grafana:latest"
 grafana_port: 3000
+# Plugins / sessions / local state; SQL metadata goes to Patroni when observability_grafana_use_external_postgresql is true.
+observability_grafana_data_dir: "/srv/grafana/data"
+# Same pattern as GitLab/Keycloak: Grafana → Patroni via Terraform lb_ip:postgres_apps_lb_port (19-app-postgres-bootstrap creates DB/user).
+observability_grafana_use_external_postgresql: "{{ apps_postgres_via_lb | default(false) }}"
+grafana_external_db_name: grafana
+grafana_external_db_user: grafana
+grafana_external_db_password: "{{ grafana_postgres_password | default('change-me-grafana-db') }}"
+
 # Official image; docker.io/library/vault no longer exists (use hashicorp/vault).
 vault_image: "hashicorp/vault:latest"
 # When true, Vault runs `server -dev` with a fixed root token id (vault_lab_root_token from group_vars/all.yml). Set false for a manually initialized Vault.

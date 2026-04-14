@@ -1,0 +1,33 @@
+---
+# Create application DBs/users on Patroni primary via dedicated LB (playbooks/19-app-postgres-bootstrap.yml).
+postgres_apps_bootstrap_enabled: "{{ apps_postgres_via_lb | default(false) | bool }}"
+
+# Resolved in tasks from lb_ip + patroni_haproxy_write_port (must match Terraform + 18-loadbalancer).
+postgres_apps_lb_host: ""
+postgres_apps_lb_port: "{{ patroni_haproxy_write_port | default(5000) }}"
+
+# Where psql/Ansible connects for this role:
+# - true (default): lb_ip (outer HAProxy → db1–db3:5000). Matches how apps use the VIP.
+# - false: delegated DB node's ansible_host:5000 only (bypass VIP — e.g. bootstrap when db-lb is down).
+postgres_apps_bootstrap_use_lb_vip: true
+
+# Keycloak (Bitnami externalDatabase)
+keycloak_external_db_name: keycloak
+keycloak_external_db_user: keycloak
+keycloak_external_db_password: "{{ keycloak_postgres_password | default('change-me-keycloak-db') }}"
+
+# GitLab Omnibus
+gitlab_external_db_name: gitlabhq_production
+gitlab_external_db_user: gitlab
+gitlab_external_db_password: "{{ gitlab_postgres_password | default('change-me-gitlab-db') }}"
+
+# SonarQube
+sonarqube_external_db_name: sonar
+sonarqube_external_db_user: sonar
+sonarqube_external_db_password: "{{ sonarqube_postgres_password | default('change-me-sonar-db') }}"
+
+# Grafana (observability VM) — SQL metadata in Patroni when true
+observability_grafana_use_external_postgresql: "{{ apps_postgres_via_lb | default(false) }}"
+grafana_external_db_name: grafana
+grafana_external_db_user: grafana
+grafana_external_db_password: "{{ grafana_postgres_password | default('change-me-grafana-db') }}"

@@ -1,0 +1,51 @@
+---
+# Patroni + etcd + HAProxy — automatic PostgreSQL failover across db1–db3.
+
+# GitLab CE (Omnibus) current releases require PostgreSQL >= 16 for external DBs.
+postgres_version: "16"
+
+patroni_etcd_version: "3.5.13"
+# linux-amd64 / linux-arm64 tarball suffix
+patroni_etcd_arch: "{{ 'arm64' if ansible_architecture == 'aarch64' else 'amd64' }}"
+
+# Client API wait (roles/patroni_ha/tasks/etcd.yml). Override wait host if loopback is wrong on your image (default: ansible_host).
+patroni_etcd_client_port: 2379
+patroni_etcd_wait_timeout: 180
+
+patroni_scope: postgres
+patroni_namespace: "/service/"
+patroni_restapi_port: 8008
+patroni_haproxy_write_port: 5000
+patroni_haproxy_read_port: 5001
+
+# Install Patroni in a venv (avoids pip breaking system Python on Ubuntu 22.04).
+patroni_venv_dir: /opt/patroni/venv
+patroni_config_path: /etc/patroni/patroni.yml
+patroni_log_dir: /var/log/patroni
+
+# PostgreSQL binaries from apt; Patroni owns data under this directory.
+patroni_postgresql_data_dir: "/var/lib/postgresql/{{ postgres_version }}/patroni"
+
+# Superuser password for Patroni-managed Postgres (use Vault in production).
+patroni_postgres_superuser_password: "change-me-patroni-postgres"
+
+# Replication role credentials (Patroni bootstrap; same names as postgres_replication role).
+postgres_replication_user: replicator
+postgres_replication_password: "replica_pass"
+
+# UFW: set false if you manage firewall elsewhere.
+patroni_firewall_enabled: true
+
+# Network: who may reach Postgres / etcd / Patroni REST (same idea as postgres_replication_cidr).
+patroni_firewall_cidr: "{{ postgres_replication_cidr | default('192.168.0.0/16') }}"
+
+# Extra bootstrap pg_hba lines (list of YAML strings). See group_vars/databases.yml (e.g. K8s pod CIDR for Keycloak).
+patroni_pg_hba_extra: []
+
+# Drop Ubuntu default cluster after package install so Patroni is the only instance.
+patroni_remove_default_pg_cluster: true
+
+# If true, remove Patroni data + etcd data (destructive — lab rebuild only).
+# Safety: both patroni_purge_data and patroni_purge_data_confirm must be true.
+patroni_purge_data: false
+patroni_purge_data_confirm: false

@@ -23,7 +23,18 @@ gitlab_registry_port: 5050
 # gitlab_external_url: "http://192.168.11.83"
 
 gitlab_data_dir: "/srv/gitlab"
+# One-shot: run gitlab-ctl reconfigure even if gitlab.rb was not changed by Ansible (e.g. after rc 137 / manual edits). Then set back to false.
+# cicd_gitlab_force_reconfigure: true
+# GitLab DB: false = Omnibus bundled PostgreSQL (data under gitlab_data_dir/data/postgresql). true = Patroni via lb_ip (see all.yml apps_postgres_via_lb).
+gitlab_use_external_postgresql: false
+# When using external PG: gitlab_external_db_use_single_patroni_haproxy: true = first `databases` host :5000 only (else lb_ip).
 
 sonarqube_image: "sonarqube:community"
 sonarqube_port: 9000
 sonarqube_data_dir: "/srv/sonarqube"
+# false = embedded DB (H2) in container, persisted on host under sonarqube_data_dir/data. true = PostgreSQL via lb_ip (see all.yml apps_postgres_via_lb).
+sonarqube_use_external_postgresql: false
+# One-shot: rebuild embedded ES indices if Sonar logs show RED / no_shard_available after JDBC or low disk (see ansible/README).
+# cicd_sonar_reset_elasticsearch_data: true
+# Embedded ES disk watermarks on a full ~25G disk: free space first (df -h, docker system prune, GitLab cleanup). Lab-only optional relax:
+# cicd_sonar_es_search_javaopts_extra: "-Ecluster.routing.allocation.disk.watermark.low=92% -Ecluster.routing.allocation.disk.watermark.high=96% -Ecluster.routing.allocation.disk.watermark.flood_stage=97%"

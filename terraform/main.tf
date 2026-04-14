@@ -76,6 +76,24 @@ module "database" {
   az_nets = module.vpc.az_nets
 }
 
+module "lb" {
+  source = "./modules/lb"
+
+  target_node        = var.target_node
+  ubuntu_template    = var.ubuntu_template
+  lxc_password       = var.lxc_password
+  lxc_create_timeout = var.lxc_create_timeout
+
+  az_nets  = module.vpc.az_nets
+  lb_ip    = var.lb_ip
+  lb_az    = var.lb_az
+  lb_cores = var.lb_cores
+  lb_ram   = var.lb_ram
+  lb_disk  = var.lb_disk
+
+  depends_on = [module.database]
+}
+
 module "instance" {
   source = "./modules/instance"
 
@@ -147,4 +165,10 @@ moved {
 moved {
   from = proxmox_vm_qemu.observability
   to   = module.instance.proxmox_vm_qemu.observability
+}
+
+# Renamed module db_lb → lb and resource proxmox_lxc.db_lb → lb (general-purpose LB LXC).
+moved {
+  from = module.db_lb.proxmox_lxc.db_lb
+  to   = module.lb.proxmox_lxc.lb
 }

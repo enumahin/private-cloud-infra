@@ -1,0 +1,167 @@
+---
+- name: Skip when app Postgres bootstrap is disabled
+  ansible.builtin.meta: end_play
+  when: not (postgres_apps_bootstrap_enabled | bool)
+
+- name: Require lb_ip when using Patroni via load balancer
+  ansible.builtin.assert:
+    that:
+      - lb_ip is defined
+      - (lb_ip | default('') | string | trim | length) > 0
+    fail_msg: >-
+      apps_postgres_via_lb requires Terraform output lb_ip and playbooks/18-loadbalancer.yml.
+      Ensure terraform apply and re-run inventory, or set apps_postgres_via_lb: false.
+
+- name: Set Postgres SQL connection facts (Patroni HAProxy write port on delegated host, or optional VIP)
+  ansible.builtin.set_fact:
+    postgres_apps_lb_host: "{{ lb_ip | trim }}"
+    postgres_apps_delegate: "{{ (groups['databases'] | sort | first) }}"
+    postgres_apps_sql_port: "{{ postgres_apps_lb_port | int }}"
+    # Use delegated node's ansible_host (not 127.0.0.1): on some hosts `bind *:5000` is IPv6-only, so IPv4 loopback refuses.
+    postgres_apps_sql_host: >-
+      {{ (lb_ip | trim) if (postgres_apps_bootstrap_use_lb_vip | default(false) | bool)
+      else (hostvars[(groups['databases'] | sort | first)]['ansible_host']) }}
+
+- name: Install psycopg2 for Ansible PostgreSQL modules (delegated DB node)
+  ansible.builtin.apt:
+    name: python3-psycopg2
+    state: present
+    update_cache: true
+  delegate_to: "{{ postgres_apps_delegate }}"
+  run_once: true
+
+- name: Verify Postgres responds via Patroni HAProxy (superuser)
+  community.postgresql.postgresql_ping:
+    login_host: "{{ postgres_apps_sql_host }}"
+    login_port: "{{ postgres_apps_sql_port | int }}"
+    login_user: postgres
+    login_password: "{{ patroni_postgres_superuser_password }}"
+    ssl_mode: disable
+  delegate_to: "{{ postgres_apps_delegate }}"
+  run_once: true
+
+- name: Create PostgreSQL role for Keycloak
+  community.postgresql.postgresql_user:
+    login_host: "{{ postgres_apps_sql_host }}"
+    login_port: "{{ postgres_apps_sql_port | int }}"
+    login_user: postgres
+    login_password: "{{ patroni_postgres_superuser_password }}"
+    ssl_mode: disable
+    name: "{{ keycloak_external_db_user }}"
+    password: "{{ keycloak_external_db_password }}"
+    role_attr_flags: LOGIN
+  delegate_to: "{{ postgres_apps_delegate }}"
+  run_once: true
+
+- name: Create PostgreSQL role for GitLab
+  community.postgresql.postgresql_user:
+    login_host: "{{ postgres_apps_sql_host }}"
+    login_port: "{{ postgres_apps_sql_port | int }}"
+    login_user: postgres
+    login_password: "{{ patroni_postgres_superuser_password }}"
+    ssl_mode: disable
+    name: "{{ gitlab_external_db_user }}"
+    password: "{{ gitlab_external_db_password }}"
+    role_attr_flags: LOGIN
+  delegate_to: "{{ postgres_apps_delegate }}"
+  run_once: true
+
+- name: Create PostgreSQL role for SonarQube
+  community.postgresql.postgresql_user:
+    login_host: "{{ postgres_apps_sql_host }}"
+    login_port: "{{ postgres_apps_sql_port | int }}"
+    login_user: postgres
+    login_password: "{{ patroni_postgres_superuser_password }}"
+    ssl_mode: disable
+    name: "{{ sonarqube_external_db_user }}"
+    password: "{{ sonarqube_external_db_password }}"
+    role_attr_flags: LOGIN
+  delegate_to: "{{ postgres_apps_delegate }}"
+  run_once: true
+
+- name: Create Keycloak database
+  community.postgresql.postgresql_db:
+    login_host: "{{ postgres_apps_sql_host }}"
+    login_port: "{{ postgres_apps_sql_port | int }}"
+    login_user: postgres
+    login_password: "{{ patroni_postgres_superuser_password }}"
+    ssl_mode: disable
+    name: "{{ keycloak_external_db_name }}"
+    owner: "{{ keycloak_external_db_user }}"
+    encoding: UTF8
+    template: template0
+  delegate_to: "{{ postgres_apps_delegate }}"
+  run_once: true
+
+- name: Create GitLab database
+  community.postgresql.postgresql_db:
+    login_host: "{{ postgres_apps_sql_host }}"
+    login_port: "{{ postgres_apps_sql_port | int }}"
+    login_user: postgres
+    login_password: "{{ patroni_postgres_superuser_password }}"
+    ssl_mode: disable
+    name: "{{ gitlab_external_db_name }}"
+    owner: "{{ gitlab_external_db_user }}"
+    encoding: UTF8
+    template: template0
+  delegate_to: "{{ postgres_apps_delegate }}"
+  run_once: true
+
+- name: Create SonarQube database
+  community.postgresql.postgresql_db:
+    login_host: "{{ postgres_apps_sql_host }}"
+    login_port: "{{ postgres_apps_sql_port | int }}"
+    login_user: postgres
+    login_password: "{{ patroni_postgres_superuser_password }}"
+    ssl_mode: disable
+    name: "{{ sonarqube_external_db_name }}"
+    owner: "{{ sonarqube_external_db_user }}"
+    encoding: UTF8
+    template: template0
+  delegate_to: "{{ postgres_apps_delegate }}"
+  run_once: true
+
+- name: Create PostgreSQL role for Grafana
+  community.postgresql.postgresql_user:
+    login_host: "{{ postgres_apps_sql_host }}"
+    login_port: "{{ postgres_apps_sql_port | int }}"
+    login_user: postgres
+    login_password: "{{ patroni_postgres_superuser_password }}"
+    ssl_mode: disable
+    name: "{{ grafana_external_db_user }}"
+    password: "{{ grafana_external_db_password }}"
+    role_attr_flags: LOGIN
+  delegate_to: "{{ postgres_apps_delegate }}"
+  run_once: true
+  when: observability_grafana_use_external_postgresql | bool
+  no_log: true
+
+- name: Create Grafana database
+  community.postgresql.postgresql_db:
+    login_host: "{{ postgres_apps_sql_host }}"
+    login_port: "{{ postgres_apps_sql_port | int }}"
+    login_user: postgres
+    login_password: "{{ patroni_postgres_superuser_password }}"
+    ssl_mode: disable
+    name: "{{ grafana_external_db_name }}"
+    owner: "{{ grafana_external_db_user }}"
+    encoding: UTF8
+    template: template0
+  delegate_to: "{{ postgres_apps_delegate }}"
+  run_once: true
+  when: observability_grafana_use_external_postgresql | bool
+
+- name: GitLab-required extensions
+  community.postgresql.postgresql_ext:
+    login_host: "{{ postgres_apps_sql_host }}"
+    login_port: "{{ postgres_apps_sql_port | int }}"
+    login_user: postgres
+    login_password: "{{ patroni_postgres_superuser_password }}"
+    ssl_mode: disable
+    db: "{{ gitlab_external_db_name }}"
+    name: "{{ item }}"
+  loop:
+    - pg_trgm
+    - btree_gist
+  delegate_to: "{{ postgres_apps_delegate }}"
+  run_once: true

@@ -1,0 +1,152 @@
+---
+# Ubuntu 22.04 (jammy): PostgreSQL 15+ is not in default repos — use official PGDG.
+- name: Add PostgreSQL PGDG APT repository on Ubuntu 22.04 (major version >= 15)
+  when:
+    - ansible_distribution == "Ubuntu"
+    - ansible_distribution_release == "jammy"
+    - (postgres_version | int) >= 15
+  block:
+    - name: Install prerequisites for PGDG
+      ansible.builtin.apt:
+        name:
+          - curl
+          - ca-certificates
+          - gnupg
+        state: present
+        update_cache: true
+
+    - name: Ensure apt keyrings directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Install PostgreSQL PGDG signing key
+      ansible.builtin.shell: |
+        set -euo pipefail
+        curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc | gpg --dearmor -o /etc/apt/keyrings/postgresql.gpg
+        chmod a+r /etc/apt/keyrings/postgresql.gpg
+      args:
+        creates: /etc/apt/keyrings/postgresql.gpg
+        executable: /bin/bash
+
+    - name: Add PGDG APT source
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/etc/apt/keyrings/postgresql.gpg] http://apt.postgresql.org/pub/repos/apt {{ ansible_distribution_release }}-pgdg main"
+        filename: pgdg
+        state: present
+
+- name: Install PostgreSQL server and tooling
+  ansible.builtin.apt:
+    name:
+      - "postgresql-{{ postgres_version }}"
+      - "postgresql-client-{{ postgres_version }}"
+      - python3-venv
+      - python3-pip
+      - python3-dev
+      - libpq-dev
+    state: present
+
+- name: Stop, disable, and mask packaged PostgreSQL (Patroni manages its own process)
+  ansible.builtin.systemd:
+    name: postgresql
+    state: stopped
+    enabled: false
+    masked: true
+
+- name: Verify postgresql systemd unit is masked
+  ansible.builtin.command:
+    argv:
+      - systemctl
+      - is-enabled
+      - postgresql
+  register: patroni_postgresql_unit_enabled
+  changed_when: false
+  failed_when: false
+
+- name: Assert distro postgresql service cannot start (masked)
+  ansible.builtin.assert:
+    that:
+      - (patroni_postgresql_unit_enabled.stdout | default('') | trim) == 'masked'
+    fail_msg: >-
+      Expected `systemctl is-enabled postgresql` to report `masked` after masking.
+      Check `systemctl status postgresql` on the host — Patroni and the packaged unit must not fight.
+
+- name: Remove default PostgreSQL cluster if present
+  ansible.builtin.command:
+    argv:
+      - pg_dropcluster
+      - "{{ postgres_version }}"
+      - main
+      - --stop
+  register: patroni_pg_drop
+  changed_when: "'Removing' in patroni_pg_drop.stdout | default('')"
+  failed_when: false
+  when: patroni_remove_default_pg_cluster | bool
+
+- name: Ensure Patroni log directory
+  ansible.builtin.file:
+    path: "{{ patroni_log_dir }}"
+    state: directory
+    owner: postgres
+    group: postgres
+    mode: "0755"
+
+- name: Create Patroni Python venv
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -m
+      - venv
+      - "{{ patroni_venv_dir }}"
+    creates: "{{ patroni_venv_dir }}/bin/pip"
+
+- name: Install Patroni with etcd3 and PostgreSQL driver in venv
+  ansible.builtin.pip:
+    name:
+      - "patroni[etcd3]"
+      - "psycopg2-binary"
+    state: present
+    virtualenv: "{{ patroni_venv_dir }}"
+    virtualenv_command: python3 -m venv
+
+- name: Ensure Patroni config directory
+  ansible.builtin.file:
+    path: "{{ patroni_config_path | dirname }}"
+    state: directory
+    mode: "0755"
+
+- name: Deploy Patroni configuration
+  ansible.builtin.template:
+    src: patroni.yml.j2
+    dest: "{{ patroni_config_path }}"
+    owner: postgres
+    group: postgres
+    mode: "0640"
+  no_log: true
+  notify: Restart patroni
+
+- name: Deploy Patroni systemd unit
+  ansible.builtin.template:
+    src: patroni.service.j2
+    dest: /etc/systemd/system/patroni.service
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart patroni
+
+- name: Enable and start Patroni
+  ansible.builtin.systemd:
+    name: patroni
+    state: started
+    enabled: true
+    daemon_reload: true
+
+# Check from the DB host itself (not the Ansible controller) so controller→node:5432 routing/UFW does not matter.
+- name: Wait for PostgreSQL on this node (Patroni may take time to bootstrap)
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 5432
+    timeout: 300
+    delay: 5
+  delegate_to: "{{ inventory_hostname }}"
