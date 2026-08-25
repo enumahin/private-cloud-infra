@@ -1,7 +1,7 @@
 ---
 gitlab_config_path: "/srv/gitlab/config/gitlab.rb"
-# Use http:// in lab unless real TLS files exist under /etc/gitlab/ssl/<host>.{crt,key}. https:// makes nginx load those certs and fail if missing.
-gitlab_registry_external_url: "http://registry.lab.local:5050"
+# Public HTTPS URL (Cloudflare terminates TLS). registry_nginx listens HTTP — see tasks.
+gitlab_registry_external_url: "https://gitlab-registry.alienworkspace.dev"
 gitlab_registry_port: 5050
 # gitlab-ctl reconfigure can sit behind an existing Cinc/Chef run (warn: "will wait for it to finish").
 registry_gitlab_reconfigure_async_seconds: 7200

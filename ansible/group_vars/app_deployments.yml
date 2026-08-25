@@ -2,3 +2,14 @@
 deploy_argocd: true
 sample_app_enabled: true
 app_namespace: "apps"
+uhp_namespace: "uhp"
+create_uhp_namespace: true
+# Argo CD UI via ingress-nginx (run playbooks/07-ingress.yml before 13-app-deployments.yml).
+# Public URL: https://argocd.alienworkspace.dev (Cloudflare Tunnel → ingress NodePort; see group_vars/cloudflared.yml).
+argocd_ingress_enabled: true
+argocd_ingress_hostname: "argocd.alienworkspace.dev"
+# Extra LAN hostnames on the same Ingress (DNS → MetalLB VIP 192.168.1.240).
+argocd_ingress_extra_hosts:
+  - argo.lab.local
+argocd_external_url: "https://argocd.alienworkspace.dev"
+argocd_ingress_tls: false

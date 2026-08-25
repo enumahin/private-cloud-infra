@@ -24,7 +24,7 @@ variable "az_nets" {
 
 variable "lb_ip" {
   type        = string
-  description = "Static IP with CIDR, e.g. 192.168.11.89/24"
+  description = "Static IP with CIDR, e.g. 192.168.1.89/24"
 }
 
 variable "lb_az" {

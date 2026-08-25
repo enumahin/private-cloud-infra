@@ -1,0 +1,103 @@
+---
+- name: Decide whether Vault port-forward is needed for role configuration
+  ansible.builtin.set_fact:
+    ehr_vault_port_forward_needed: >-
+      {{
+        (vault_use_kubectl_port_forward | default(true) | bool)
+        or ('.svc.cluster.local' in (vault_address | default('')))
+      }}
+
+- name: Set effective Vault address for role write
+  ansible.builtin.set_fact:
+    ehr_vault_address_effective: >-
+      {{
+        ('http://127.0.0.1:' ~ (vault_port_forward_local_port | default(8200) | string))
+        if (ehr_vault_port_forward_needed | bool)
+        else (vault_address | default(ehr_vault_addr) | trim | regex_replace('/+$', ''))
+      }}
+
+- name: Check in-cluster Vault Service exists
+  ansible.builtin.command:
+    argv:
+      - "{{ ehr_kubectl_cmd }}"
+      - --kubeconfig
+      - "{{ ehr_kubeconfig }}"
+      - -n
+      - "{{ vault_port_forward_namespace | default('vault') }}"
+      - get
+      - svc
+      - "{{ vault_port_forward_service | default('vault') }}"
+      - -o
+      - name
+  register: ehr_vault_svc_check
+  changed_when: false
+  failed_when: false
+  when: ehr_vault_port_forward_needed | bool
+
+- name: Start kubectl port-forward to Vault for role configuration
+  ansible.builtin.shell: |
+    set -euo pipefail
+    pkill -f "kubectl.*port-forward.*{{ vault_port_forward_service | default('vault') }}.*{{ vault_port_forward_local_port | default(8200) }}" 2>/dev/null || true
+    nohup "{{ ehr_kubectl_cmd }}" --kubeconfig "{{ ehr_kubeconfig }}" \
+      -n "{{ vault_port_forward_namespace | default('vault') }}" \
+      port-forward "svc/{{ vault_port_forward_service | default('vault') }}" \
+      "{{ vault_port_forward_local_port | default(8200) }}:{{ vault_port_forward_remote_port | default(8200) }}" \
+      >/tmp/ehr-vault-port-forward.log 2>&1 &
+    echo $!
+  args:
+    executable: /bin/bash
+  register: ehr_vault_pf_pid
+  when:
+    - ehr_vault_port_forward_needed | bool
+    - ehr_vault_svc_check.rc | default(1) == 0
+
+- name: Wait for Vault API via port-forward
+  ansible.builtin.uri:
+    url: "{{ ehr_vault_address_effective }}/v1/sys/health"
+    method: GET
+    status_code: [200, 429, 472, 473, 501, 503]
+    timeout: 10
+    validate_certs: false
+  register: ehr_vault_health
+  until: ehr_vault_health is succeeded
+  retries: 30
+  delay: 1
+  when:
+    - ehr_vault_port_forward_needed | bool
+    - ehr_vault_pf_pid is changed or ehr_vault_pf_pid is defined
+
+- name: Fail when Vault token is missing for role configuration
+  ansible.builtin.fail:
+    msg: >-
+      Set vault_token or vault_lab_root_token in group_vars/all.yml to configure auth/kubernetes/role/{{ ehr_vault_role }}.
+  when: (vault_token | default(vault_lab_root_token | default('')) | trim | length) == 0
+
+- name: Configure Vault Kubernetes role for EHR ServiceAccount
+  ansible.builtin.command:
+    argv:
+      - vault
+      - write
+      - "auth/{{ ehr_vault_auth_path }}/role/{{ ehr_vault_role }}"
+      - "bound_service_account_names={{ ehr_service_account_name }}"
+      - "bound_service_account_namespaces={{ uhp_namespace }}"
+      - "policies={{ ehr_vault_role_policies }}"
+      - "ttl={{ ehr_vault_role_ttl }}"
+      - "max_ttl={{ ehr_vault_role_max_ttl }}"
+  environment:
+    VAULT_ADDR: "{{ ehr_vault_address_effective }}"
+    VAULT_TOKEN: "{{ vault_token | default(vault_lab_root_token) }}"
+  register: ehr_vault_role_write
+  changed_when: "'Success' in (ehr_vault_role_write.stdout | default('')) or ehr_vault_role_write.rc == 0"
+
+- name: Stop Vault port-forward after role configuration
+  ansible.builtin.shell: |
+    set -euo pipefail
+    if [ -n "{{ ehr_vault_pf_pid.stdout | default('') | trim }}" ]; then
+      kill "{{ ehr_vault_pf_pid.stdout | trim }}" 2>/dev/null || true
+    fi
+    pkill -f "kubectl.*port-forward.*{{ vault_port_forward_service | default('vault') }}.*{{ vault_port_forward_local_port | default(8200) }}" 2>/dev/null || true
+  args:
+    executable: /bin/bash
+  changed_when: false
+  failed_when: false
+  when: ehr_vault_port_forward_needed | bool

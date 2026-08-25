@@ -42,7 +42,7 @@ def build_inventory(terraform_dir: Path) -> dict:
     master_ip = _val(tf, "k8s_master_ip")
     worker_ips = _val(tf, "k8s_worker_ips", [])
     ci_cd_ip = _val(tf, "ci_cd_ip")
-    # Feeds hostvars for observability-vm; group_vars/vault_k8s.yml builds vault_address from that host:8200.
+    # Optional legacy VM; empty when create_observability_vm=false (in-cluster GitOps obs).
     obs_ip = _val(tf, "observability_ip")
     localstack_ip = _val(tf, "localstack_ip")
     db_by_az = _val(tf, "db_lxc_by_az", {})
@@ -62,16 +62,30 @@ def build_inventory(terraform_dir: Path) -> dict:
         "loadbalancer": {"hosts": []},
         # Capability groups mirror static inventory structure.
         "ingress": {"children": ["k8s_master"]},
+        "metallb": {"children": ["k8s_master"]},
         "storage": {"children": ["k8s_master"]},
         "vault_k8s": {"children": ["k8s_master"]},
         "logging": {"children": ["k8s_master"]},
         "keycloak": {"children": ["k8s_master"]},
         "app_deployments": {"children": ["k8s_master"]},
+        "ehr_uhp": {"children": ["k8s_master"]},
         "registry_config": {"children": ["ci_cd"]},
         "openstack_integration": {"children": ["ci_cd"]},
-        "dns": {"children": ["observability"]},
-        "backups": {"children": ["databases", "ci_cd", "observability"]},
+        "dns": {"children": ["ci_cd"]},
+        "backups": {"children": ["databases", "ci_cd"]},
+        "proxmox": {"hosts": []},
     }
+
+    # Bare-metal PVE for Cloudflare Tunnel (not a Terraform guest).
+    proxmox_ip = os.environ.get("PROXMOX_HOST", "192.168.1.108")
+    proxmox_user = os.environ.get("PROXMOX_SSH_USER", "root")
+    if proxmox_ip:
+        host = "server"
+        groups["proxmox"]["hosts"].append(host)
+        hostvars[host] = {
+            "ansible_host": proxmox_ip,
+            "ansible_user": proxmox_user,
+        }
 
     if master_ip:
         host = "k8s-master"
@@ -107,7 +121,7 @@ def build_inventory(terraform_dir: Path) -> dict:
         hostvars[host] = {
             "ansible_host": localstack_ip,
             "ansible_user": ssh_user,
-            "az": _val(tf, "localstack_az", "az2"),
+            "az": _val(tf, "localstack_az", "az1"),
         }
 
     for az_key in ("az1", "az2", "az3"):

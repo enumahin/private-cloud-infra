@@ -1,0 +1,136 @@
+---
+- name: Ensure Helm is installed
+  ansible.builtin.shell: |
+    set -euo pipefail
+    command -v helm >/dev/null 2>&1 || curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+  args:
+    executable: /bin/bash
+  check_mode: false
+
+- name: Require Kubernetes admin kubeconfig (run kubeadm init / k8s role on this host first)
+  ansible.builtin.stat:
+    path: "{{ metallb_kubeconfig }}"
+  register: metallb_admin_conf
+
+- name: Fail if cluster kubeconfig is missing
+  ansible.builtin.fail:
+    msg: >-
+      {{ metallb_kubeconfig }} not found. Run playbooks/02-k8s.yml (or playbooks/21-metallb.yml, which includes the k8s role)
+      so kubeadm init creates this file, then re-run MetalLB.
+  when: not metallb_admin_conf.stat.exists
+
+- name: Add MetalLB Helm repository
+  ansible.builtin.shell: helm repo add metallb "{{ metallb_chart_repo }}" || helm repo update
+  args:
+    executable: /bin/bash
+  check_mode: false
+
+- name: Update Helm repositories
+  ansible.builtin.command:
+    argv:
+      - helm
+      - repo
+      - update
+  check_mode: false
+
+- name: Query Helm release status (detect stuck pending operation)
+  ansible.builtin.command:
+    argv:
+      - helm
+      - status
+      - "{{ metallb_release_name }}"
+      - -n
+      - "{{ metallb_namespace }}"
+      - -o
+      - json
+      - --kubeconfig
+      - "{{ metallb_kubeconfig }}"
+  register: metallb_helm_status_cmd
+  failed_when: false
+  changed_when: false
+
+- name: Uninstall Helm release stuck in pending state (clears "another operation is in progress")
+  ansible.builtin.command:
+    argv:
+      - helm
+      - uninstall
+      - "{{ metallb_release_name }}"
+      - -n
+      - "{{ metallb_namespace }}"
+      - --kubeconfig
+      - "{{ metallb_kubeconfig }}"
+      - --wait
+  when:
+    - metallb_helm_clear_pending_release | default(true) | bool
+    - metallb_helm_status_cmd.rc == 0
+    - (metallb_helm_status_cmd.stdout | default('{}') | from_json).info.status | default('') in ['pending-install', 'pending-upgrade', 'pending-rollback']
+  register: metallb_helm_uninstall_pending
+  changed_when: true
+
+- name: "Deploy MetalLB (Helm; max wait {{ metallb_helm_timeout }})"
+  ansible.builtin.command:
+    argv: "{{ ['helm', 'upgrade', '--install', metallb_release_name, metallb_chart_ref, '--namespace', metallb_namespace, '--create-namespace', '--kubeconfig', metallb_kubeconfig, '--timeout', metallb_helm_timeout, '--wait'] + (metallb_helm_extra_args | default([])) }}"
+  check_mode: false
+
+- name: Wait for MetalLB IPAddressPool CRD
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig
+      - "{{ metallb_kubeconfig }}"
+      - wait
+      - --for
+      - condition=established
+      - --timeout={{ metallb_wait_crds_timeout }}
+      - crd/ipaddresspools.metallb.io
+  changed_when: false
+
+- name: Wait for MetalLB L2Advertisement CRD
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig
+      - "{{ metallb_kubeconfig }}"
+      - wait
+      - --for
+      - condition=established
+      - --timeout={{ metallb_wait_crds_timeout }}
+      - crd/l2advertisements.metallb.io
+  changed_when: false
+
+- name: Wait for MetalLB controller deployment
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig
+      - "{{ metallb_kubeconfig }}"
+      - -n
+      - "{{ metallb_namespace }}"
+      - rollout
+      - status
+      - deployment/metallb-controller
+      - --timeout={{ metallb_wait_deploy_timeout }}
+  changed_when: false
+
+- name: Render MetalLB address pool and L2 advertisement
+  ansible.builtin.template:
+    src: metallb-config.yaml.j2
+    dest: /tmp/metallb-config.ansible.yaml
+    mode: "0644"
+
+- name: Apply MetalLB address pool and L2 advertisement
+  ansible.builtin.command:
+    argv:
+      - kubectl
+      - --kubeconfig
+      - "{{ metallb_kubeconfig }}"
+      - apply
+      - -f
+      - /tmp/metallb-config.ansible.yaml
+  register: metallb_config_apply
+  changed_when: "'configured' in metallb_config_apply.stdout or 'created' in metallb_config_apply.stdout"
+
+- name: Remove temporary MetalLB config
+  ansible.builtin.file:
+    path: /tmp/metallb-config.ansible.yaml
+    state: absent

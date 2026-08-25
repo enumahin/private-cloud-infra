@@ -19,10 +19,19 @@ gitlab_http_port: 80
 gitlab_https_port: 443
 gitlab_ssh_port: 2222
 gitlab_registry_port: 5050
-# Uncomment and set to the exact URL you use in the browser if auto http://<VM IP> is wrong (DNS, HTTPS, or nonstandard port).
-# gitlab_external_url: "http://192.168.11.83"
+# Behind Cloudflare: registry relative URLs (written to gitlab.rb + reconfigure by cicd role).
+gitlab_registry_http_relativeurls: true
+# Public URL (Cloudflare Tunnel terminates TLS). Must match the browser address exactly.
+gitlab_external_url: "https://gitlab.alienworkspace.dev"
+# TLS ends at Cloudflare; Omnibus serves HTTP on :80 only.
+gitlab_tls_terminated_at_proxy: true
 
 gitlab_data_dir: "/srv/gitlab"
+# Memory-constrained Omnibus (puma single process, lower Sidekiq, no Pages/Prometheus exporters).
+# https://docs.gitlab.com/omnibus/settings/memory_constrained_envs/
+gitlab_memory_constrained: true
+# Docker hard cap (existing containers keep their old --memory until recreate). Role default is 4g.
+# gitlab_memory_limit: "4g"
 # One-shot: run gitlab-ctl reconfigure even if gitlab.rb was not changed by Ansible (e.g. after rc 137 / manual edits). Then set back to false.
 # cicd_gitlab_force_reconfigure: true
 # GitLab DB: false = Omnibus bundled PostgreSQL (data under gitlab_data_dir/data/postgresql). true = Patroni via lb_ip (see all.yml apps_postgres_via_lb).
@@ -32,9 +41,15 @@ gitlab_use_external_postgresql: false
 sonarqube_image: "sonarqube:community"
 sonarqube_port: 9000
 sonarqube_data_dir: "/srv/sonarqube"
+# Public URL for links, webhooks, and OAuth callbacks (Cloudflare HTTPS).
+sonarqube_server_base_url: "https://sonar.alienworkspace.dev"
 # false = embedded DB (H2) in container, persisted on host under sonarqube_data_dir/data. true = PostgreSQL via lb_ip (see all.yml apps_postgres_via_lb).
 sonarqube_use_external_postgresql: false
 # One-shot: rebuild embedded ES indices if Sonar logs show RED / no_shard_available after JDBC or low disk (see ansible/README).
 # cicd_sonar_reset_elasticsearch_data: true
 # Embedded ES disk watermarks on a full ~25G disk: free space first (df -h, docker system prune, GitLab cleanup). Lab-only optional relax:
 # cicd_sonar_es_search_javaopts_extra: "-Ecluster.routing.allocation.disk.watermark.low=92% -Ecluster.routing.allocation.disk.watermark.high=96% -Ecluster.routing.allocation.disk.watermark.flood_stage=97%"
+
+# Cloudflare Tunnel lives on the Proxmox host (group_vars/proxmox.yml + playbooks/20-cloudflared.yml).
+# Do not run cloudflared on ci-cd (origins are reached over the LAN from PVE).
+cloudflared_enabled: false

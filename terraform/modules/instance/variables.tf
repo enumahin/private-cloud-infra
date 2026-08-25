@@ -47,6 +47,16 @@ variable "k8s_worker_disk" {
   description = "k8s-worker disk size."
 }
 
+variable "k8s_worker_count" {
+  type        = number
+  description = "Number of k8s-worker VMs to create (0–2)."
+}
+
+variable "create_observability_vm" {
+  type        = bool
+  description = "When true, create the observability QEMU VM."
+}
+
 variable "ci_cd_ram" {
   type        = number
   description = "ci-cd RAM in MB."

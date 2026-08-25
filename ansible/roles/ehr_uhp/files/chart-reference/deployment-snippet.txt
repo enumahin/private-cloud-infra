@@ -1,0 +1,27 @@
+# Add to k8s/helm/ehr/templates/deployment.yaml — pod spec (sibling of containers:).
+#
+#   spec:
+#     template:
+#       spec:
+#         serviceAccountName: {{ include "ehr.fullname" . }}
+#         containers:
+#           ...
+#
+# Wire env from values.yaml (Ansible passes these via Argo CD Application helm.values):
+#
+#   env:
+#     - name: VAULT_ADDR
+#       value: "http://vault.vault.svc.cluster.local:8200"
+#     - name: VAULT_AUTH_PATH
+#       value: "auth/kubernetes"
+#     - name: VAULT_ROLE
+#       value: "uhp-ehr"
+#     - name: VAULT_TRANSIT_KEY
+#       value: "uhp-pii"
+#
+# Example values.yaml wiring:
+#
+#   {{- range .Values.env }}
+#     - name: {{ .name }}
+#       value: {{ .value | quote }}
+#   {{- end }}

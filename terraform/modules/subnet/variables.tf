@@ -13,6 +13,11 @@ variable "k8s_worker2_ip" {
   description = "k8s-worker2 IP including CIDR."
 }
 
+variable "k8s_worker_count" {
+  type        = number
+  description = "Number of k8s-worker VMs (0–2); filters worker IPs in outputs."
+}
+
 variable "ci_cd_ip" {
   type        = string
   description = "ci-cd IP including CIDR."
@@ -26,6 +31,11 @@ variable "localstack_ip" {
 variable "obs_ip" {
   type        = string
   description = "observability IP including CIDR."
+}
+
+variable "create_observability_vm" {
+  type        = bool
+  description = "When false, observability_ip output is empty (in-cluster observability)."
 }
 
 variable "db1_ip" {

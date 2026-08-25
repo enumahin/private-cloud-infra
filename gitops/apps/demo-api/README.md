@@ -1,3 +1,5 @@
-# Demo API app
+# Demo API
 
-Place Deployment/Service/Ingress or Helm values for a demo API. ArgoCD Application can point at this path.
+Placeholder for a sample API Deployment/Service/Ingress. Argo CD can sync manifests from this path once **`application-root.yaml`** points at your repo.
+
+Parent: [../../README.md](../../README.md)

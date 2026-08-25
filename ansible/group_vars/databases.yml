@@ -5,6 +5,17 @@ security_repair_mixed_python310: true
 # Proxmox CTs: auditd cannot run (no usable kernel audit in the guest); omit it even if virt facts differ.
 security_hardening_packages_audit: []
 
+# UFW (11-security-hardening.yml): keep Patroni/etcd/HAProxy reachable if hardening re-runs
+# after 05-databases (patroni_ha also adds CIDR-scoped rules; these are a safety net).
+security_open_ports:
+  - 22
+  - 2379
+  - 2380
+  - 5432
+  - 5000
+  - 5001
+  - 8008
+
 # Native PostgreSQL only; common role skips Docker tasks for group `databases` anyway — explicit for clarity.
 common_install_docker: false
 

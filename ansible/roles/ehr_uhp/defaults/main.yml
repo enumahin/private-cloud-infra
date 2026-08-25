@@ -1,0 +1,48 @@
+---
+# EHR / UHP app — Vault Kubernetes auth (Transit encrypt/decrypt for PII).
+# Chart source: https://gitlab.alienworkspace.dev/ehr/deployment.git (path k8s/helm/ehr)
+# Argo CD Application name on cluster: zhenus-uhp
+
+ehr_uhp_enabled: true
+ehr_kubeconfig: "/etc/kubernetes/admin.conf"
+
+# K8s workload namespace (renamed from ehr → uhp). Shared with app_deployments (13-app-deployments.yml).
+uhp_namespace: "uhp"
+create_uhp_namespace: true
+ehr_release_name: "zhenus-uhp"
+# Must match Vault role bound_service_account_names (verified: uhp/zhenus-uhp-ehr).
+ehr_service_account_name: "zhenus-uhp-ehr"
+
+# Helm chart location (GitLab deployment repo).
+ehr_chart_repo_url: "https://gitlab.alienworkspace.dev/ehr/deployment.git"
+ehr_chart_path: "k8s/helm/ehr"
+ehr_chart_revision: "main"
+# Set when the repo is private (prefer ansible-vault for ehr_chart_repo_password).
+ehr_chart_repo_username: ""
+ehr_chart_repo_password: ""
+
+# Vault app config — no credentials in env; SA token exchange at runtime.
+ehr_vault_addr: "http://vault.vault.svc.cluster.local:8200"
+ehr_vault_auth_path: "kubernetes"
+ehr_vault_role: "uhp-ehr"
+ehr_vault_transit_key: "uhp-pii"
+
+# Deploy via Argo CD Application (recommended; matches live zhenus-uhp app).
+ehr_deploy_via_argocd: true
+ehr_argocd_app_name: "zhenus-uhp"
+ehr_argocd_namespace: "argocd"
+ehr_argocd_project: "default"
+ehr_argocd_sync_automated: true
+ehr_argocd_prune: false
+ehr_argocd_self_heal: false
+
+# Direct Helm fallback when Argo CD is not used (lab / bootstrap).
+ehr_deploy_via_helm: false
+ehr_helm_timeout: "15m"
+ehr_helm_clear_pending_release: true
+
+# Vault role uhp-ehr — disabled by default (operator verified Vault side).
+ehr_configure_vault_role: false
+ehr_vault_role_policies: "uhp-ehr"
+ehr_vault_role_ttl: "1h"
+ehr_vault_role_max_ttl: "24h"

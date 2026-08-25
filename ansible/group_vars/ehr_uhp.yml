@@ -1,0 +1,27 @@
+---
+# EHR / UHP — Vault Kubernetes auth for PII Transit (playbooks/22-ehr-vault.yml).
+# K8s namespace: uhp (formerly ehr).
+# Requires: 02-k8s, 09-vault-k8s (Vault in-cluster), 13-app-deployments (Argo CD) when using GitOps path.
+
+ehr_uhp_enabled: true
+uhp_namespace: "uhp"
+ehr_release_name: "zhenus-uhp"
+ehr_service_account_name: "zhenus-uhp-ehr"
+
+ehr_chart_repo_url: "https://gitlab.alienworkspace.dev/ehr/deployment.git"
+ehr_chart_path: "k8s/helm/ehr"
+ehr_chart_revision: "main"
+
+ehr_vault_addr: "http://vault.vault.svc.cluster.local:8200"
+ehr_vault_auth_path: "kubernetes"
+ehr_vault_role: "uhp-ehr"
+ehr_vault_transit_key: "uhp-pii"
+
+# GitOps: matches live zhenus-uhp (automated sync, prune=false, selfHeal=false).
+ehr_deploy_via_argocd: true
+ehr_argocd_app_name: "zhenus-uhp"
+ehr_argocd_prune: false
+ehr_argocd_self_heal: false
+
+# Vault role uhp-ehr already verified on cluster — leave false unless SA name changes.
+ehr_configure_vault_role: false

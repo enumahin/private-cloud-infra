@@ -1,0 +1,105 @@
+---
+- name: Skip k8s Argo CD connector when disabled
+  ansible.builtin.meta: end_host
+  when: not (cloudflared_argocd_use_k8s_connector | default(true) | bool)
+
+- name: Load cloudflared variables from Proxmox (credentials source) host
+  ansible.builtin.set_fact:
+    cloudflared_tunnel_id: "{{ hostvars[cloudflared_credentials_source_host]['cloudflared_tunnel_id'] | default(cloudflared_tunnel_id | default('')) }}"
+    cloudflared_argocd_hostname: "{{ hostvars[cloudflared_credentials_source_host]['cloudflared_argocd_hostname'] | default(cloudflared_argocd_hostname) }}"
+    cloudflared_credentials_dir: "{{ hostvars[cloudflared_credentials_source_host]['cloudflared_credentials_dir'] | default(cloudflared_credentials_dir | default('/root/.cloudflared')) }}"
+    argocd_namespace: "{{ hostvars[groups['k8s_master'][0]]['argocd_namespace'] | default('argocd') }}"
+  run_once: true
+
+- name: Fail when cloudflared tunnel id is unset
+  ansible.builtin.fail:
+    msg: Set cloudflared_tunnel_id in group_vars/proxmox.yml (same tunnel as the Proxmox connector).
+  when: (cloudflared_tunnel_id | default('') | trim | length) == 0
+
+- name: Locate kubectl binary
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /usr/bin/kubectl
+    - /usr/local/bin/kubectl
+  register: cloudflared_kubectl_stat
+
+- name: Set kubectl command path
+  ansible.builtin.set_fact:
+    cloudflared_kubectl_cmd: "{{ (cloudflared_kubectl_stat.results | selectattr('stat.exists', 'defined') | selectattr('stat.exists', 'equalto', true) | map(attribute='item') | first | default('')) }}"
+
+- name: Fail when kubectl is missing
+  ansible.builtin.fail:
+    msg: kubectl not found on k8s_master. Run playbooks/02-k8s.yml first.
+  when: cloudflared_kubectl_cmd | length == 0
+
+- name: Read tunnel credentials from Proxmox host
+  ansible.builtin.slurp:
+    src: "{{ cloudflared_credentials_dir }}/{{ cloudflared_tunnel_id }}.json"
+  delegate_to: "{{ cloudflared_credentials_source_host }}"
+  run_once: true
+  register: cloudflared_tunnel_cred_slurp
+  become: true
+
+- name: Parse tunnel credentials JSON
+  ansible.builtin.set_fact:
+    cloudflared_tunnel_credentials_json: "{{ cloudflared_tunnel_cred_slurp.content | b64decode | from_json }}"
+  run_once: true
+  no_log: true
+
+- name: Render in-cluster cloudflared config for Argo CD
+  ansible.builtin.set_fact:
+    cloudflared_k8s_config_rendered: "{{ lookup('template', role_path + '/templates/config-k8s-argocd.yaml.j2') }}"
+  run_once: true
+
+- name: Ensure cloudflared namespace exists
+  ansible.builtin.shell: |
+    set -euo pipefail
+    "{{ cloudflared_kubectl_cmd }}" --kubeconfig "{{ cloudflared_k8s_kubeconfig }}" \
+      create namespace "{{ cloudflared_k8s_namespace }}" --dry-run=client -o yaml \
+      | "{{ cloudflared_kubectl_cmd }}" --kubeconfig "{{ cloudflared_k8s_kubeconfig }}" apply -f -
+  args:
+    executable: /bin/bash
+  register: cloudflared_ns_apply
+  changed_when: "'created' in (cloudflared_ns_apply.stdout | default('')) or 'configured' in (cloudflared_ns_apply.stdout | default(''))"
+
+- name: Render in-cluster cloudflared manifest
+  ansible.builtin.template:
+    src: cloudflared-k8s-deployment.yaml.j2
+    dest: /tmp/cloudflared-k8s-argocd.yaml
+    mode: "0600"
+  no_log: true
+
+- name: Deploy in-cluster cloudflared connector for Argo CD
+  ansible.builtin.command:
+    argv:
+      - "{{ cloudflared_kubectl_cmd }}"
+      - --kubeconfig
+      - "{{ cloudflared_k8s_kubeconfig }}"
+      - apply
+      - -f
+      - /tmp/cloudflared-k8s-argocd.yaml
+  register: cloudflared_k8s_apply
+  changed_when: >
+    'created' in (cloudflared_k8s_apply.stdout | default(''))
+    or 'configured' in (cloudflared_k8s_apply.stdout | default(''))
+
+- name: Wait for in-cluster cloudflared pod
+  ansible.builtin.command:
+    argv:
+      - "{{ cloudflared_kubectl_cmd }}"
+      - --kubeconfig
+      - "{{ cloudflared_k8s_kubeconfig }}"
+      - rollout
+      - status
+      - deployment/cloudflared
+      - -n
+      - "{{ cloudflared_k8s_namespace }}"
+      - --timeout=120s
+  changed_when: false
+
+- name: Show Argo CD tunnel connector status
+  ansible.builtin.debug:
+    msg: >-
+      In-cluster cloudflared routes https://{{ cloudflared_argocd_hostname }} → argocd-server:80.
+      Host tunnel on Proxmox covers GitLab, registry, Sonar, and server.alienworkspace.dev (:8006).

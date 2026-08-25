@@ -1,0 +1,209 @@
+---
+- name: Skip EHR Vault deploy when disabled
+  ansible.builtin.meta: end_host
+  when: not (ehr_uhp_enabled | default(true) | bool)
+
+- name: Locate kubectl binary
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - /usr/bin/kubectl
+    - /usr/local/bin/kubectl
+  register: ehr_kubectl_stat
+
+- name: Set kubectl command path
+  ansible.builtin.set_fact:
+    ehr_kubectl_cmd: "{{ (ehr_kubectl_stat.results | selectattr('stat.exists', 'defined') | selectattr('stat.exists', 'equalto', true) | map(attribute='item') | first | default('')) }}"
+
+- name: Fail when kubectl is missing
+  ansible.builtin.fail:
+    msg: >-
+      kubectl not found. Run playbooks/02-k8s.yml on k8s_master first.
+  when: ehr_kubectl_cmd | length == 0
+
+- name: Ensure Helm is installed
+  ansible.builtin.shell: |
+    set -euo pipefail
+    command -v helm >/dev/null 2>&1 || curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+  args:
+    executable: /bin/bash
+  when: ehr_deploy_via_helm | bool
+  check_mode: false
+
+- name: Ensure uhp namespace exists
+  ansible.builtin.shell: |
+    set -euo pipefail
+    "{{ ehr_kubectl_cmd }}" --kubeconfig "{{ ehr_kubeconfig }}" create namespace "{{ uhp_namespace }}" --dry-run=client -o yaml \
+      | "{{ ehr_kubectl_cmd }}" --kubeconfig "{{ ehr_kubeconfig }}" apply -f -
+  args:
+    executable: /bin/bash
+  when: create_uhp_namespace | default(true) | bool
+  check_mode: false
+
+- name: Render EHR dedicated ServiceAccount manifest
+  ansible.builtin.template:
+    src: serviceaccount.yaml.j2
+    dest: /tmp/ehr-serviceaccount.yaml
+    mode: "0644"
+
+- name: Apply EHR dedicated ServiceAccount (zhenus-uhp-ehr)
+  ansible.builtin.command:
+    argv:
+      - "{{ ehr_kubectl_cmd }}"
+      - --kubeconfig
+      - "{{ ehr_kubeconfig }}"
+      - apply
+      - -f
+      - /tmp/ehr-serviceaccount.yaml
+  register: ehr_sa_apply
+  changed_when: >-
+    'created' in (ehr_sa_apply.stdout | default(''))
+    or 'configured' in (ehr_sa_apply.stdout | default(''))
+  check_mode: false
+
+- name: Render EHR Helm values (Vault env + serviceAccountName)
+  ansible.builtin.template:
+    src: ehr-helm-values.yaml.j2
+    dest: /tmp/ehr-helm-values.yaml
+    mode: "0600"
+
+- name: Render Argo CD Application for zhenus-uhp
+  ansible.builtin.template:
+    src: argocd-application.yaml.j2
+    dest: /tmp/ehr-argocd-application.yaml
+    mode: "0644"
+  when: ehr_deploy_via_argocd | bool
+
+- name: Apply Argo CD Application (GitOps — no kubectl patch on Deployment)
+  ansible.builtin.command:
+    argv:
+      - "{{ ehr_kubectl_cmd }}"
+      - --kubeconfig
+      - "{{ ehr_kubeconfig }}"
+      - apply
+      - -f
+      - /tmp/ehr-argocd-application.yaml
+  when: ehr_deploy_via_argocd | bool
+  register: ehr_argocd_apply
+  changed_when: >-
+    'created' in (ehr_argocd_apply.stdout | default(''))
+    or 'configured' in (ehr_argocd_apply.stdout | default(''))
+  check_mode: false
+
+- name: Fail when both Argo CD and direct Helm deploy are disabled
+  ansible.builtin.fail:
+    msg: Enable ehr_deploy_via_argocd or ehr_deploy_via_helm.
+  when:
+    - not (ehr_deploy_via_argocd | bool)
+    - not (ehr_deploy_via_helm | bool)
+
+- name: Clone EHR deployment repository for direct Helm install
+  ansible.builtin.git:
+    repo: >-
+      {{
+        (ehr_chart_repo_url | regex_replace('^https://', 'https://' ~ ehr_chart_repo_username ~ ':' ~ ehr_chart_repo_password ~ '@'))
+        if ((ehr_chart_repo_username | default('') | length) > 0 and (ehr_chart_repo_password | default('') | length) > 0)
+        else ehr_chart_repo_url
+      }}
+    dest: /tmp/ehr-deployment-chart
+    version: "{{ ehr_chart_revision }}"
+    force: true
+  environment:
+    GIT_TERMINAL_PROMPT: "0"
+  when:
+    - ehr_deploy_via_helm | bool
+    - not (ehr_deploy_via_argocd | bool)
+  no_log: "{{ (ehr_chart_repo_password | default('') | length) > 0 }}"
+
+- name: Query Helm release status for EHR (detect stuck pending)
+  ansible.builtin.command:
+    argv:
+      - helm
+      - status
+      - "{{ ehr_release_name }}"
+      - -n
+      - "{{ uhp_namespace }}"
+      - -o
+      - json
+      - --kubeconfig
+      - "{{ ehr_kubeconfig }}"
+  register: ehr_helm_status_cmd
+  failed_when: false
+  changed_when: false
+  when:
+    - ehr_deploy_via_helm | bool
+    - not (ehr_deploy_via_argocd | bool)
+
+- name: Uninstall EHR Helm release stuck in pending state
+  ansible.builtin.command:
+    argv:
+      - helm
+      - uninstall
+      - "{{ ehr_release_name }}"
+      - -n
+      - "{{ uhp_namespace }}"
+      - --kubeconfig
+      - "{{ ehr_kubeconfig }}"
+      - --wait
+  when:
+    - ehr_deploy_via_helm | bool
+    - not (ehr_deploy_via_argocd | bool)
+    - ehr_helm_clear_pending_release | default(true) | bool
+    - ehr_helm_status_cmd.rc == 0
+    - (ehr_helm_status_cmd.stdout | default('{}') | from_json).info.status | default('') in ['pending-install', 'pending-upgrade', 'pending-rollback']
+  check_mode: false
+
+- name: Deploy EHR chart via Helm (direct; bypasses Argo CD)
+  ansible.builtin.command:
+    argv:
+      - helm
+      - upgrade
+      - --install
+      - "{{ ehr_release_name }}"
+      - "/tmp/ehr-deployment-chart/{{ ehr_chart_path }}"
+      - --namespace
+      - "{{ uhp_namespace }}"
+      - --create-namespace
+      - --kubeconfig
+      - "{{ ehr_kubeconfig }}"
+      - --timeout
+      - "{{ ehr_helm_timeout }}"
+      - -f
+      - /tmp/ehr-helm-values.yaml
+  when:
+    - ehr_deploy_via_helm | bool
+    - not (ehr_deploy_via_argocd | bool)
+  check_mode: false
+
+- name: Configure Vault role uhp-ehr when requested
+  ansible.builtin.include_tasks: vault_role.yml
+  when: ehr_configure_vault_role | bool
+
+- name: Verify EHR ServiceAccount exists
+  ansible.builtin.command:
+    argv:
+      - "{{ ehr_kubectl_cmd }}"
+      - --kubeconfig
+      - "{{ ehr_kubeconfig }}"
+      - -n
+      - "{{ uhp_namespace }}"
+      - get
+      - serviceaccount
+      - "{{ ehr_service_account_name }}"
+      - -o
+      - name
+  register: ehr_sa_verify
+  changed_when: false
+  failed_when: ehr_sa_verify.rc != 0
+
+- name: Show post-deploy notes
+  ansible.builtin.debug:
+    msg: >-
+      EHR Vault integration applied.
+      ServiceAccount: {{ uhp_namespace }}/{{ ehr_service_account_name }} (Vault role {{ ehr_vault_role }}).
+      {% if ehr_deploy_via_argocd | bool %}
+      Argo CD app {{ ehr_argocd_app_name }} updated — sync from GitLab chart with helm values for VAULT_* env.
+      Ensure chart templates include serviceaccount.yaml and deployment serviceAccountName (see playbook docs).
+      {% endif %}
+      App login: POST {{ ehr_vault_addr }}/v1/auth/{{ ehr_vault_auth_path }}/login with role={{ ehr_vault_role }} and SA JWT.
+      Transit key: {{ ehr_vault_transit_key }} (encrypt/decrypt/rewrap only; rotation is operator/Vault auto_rotate_period=720h).

@@ -1,7 +1,9 @@
-# Lab Dashboard (React + TypeScript)
+# Lab dashboard (optional scaffold)
 
-Monitor VMs, LXCs, DB replication, and Prometheus metrics.
+Optional React + TypeScript UI — not required for the core lab. If you extend it:
 
-- Run: `npm install && npm run dev`
-- Build: `npm run build`
-- Configure API base URL to your Proxmox / Prometheus / backend in env or config.
+- `npm install && npm run dev`
+- `npm run build`
+- Point API URLs at your Prometheus / backend in env or config.
+
+Parent project: [../../README.md](../../README.md)

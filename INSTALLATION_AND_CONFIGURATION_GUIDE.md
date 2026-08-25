@@ -4,9 +4,12 @@ This document explains **what** gets installed and **how** it is configured acro
 
 **Related docs**
 
-- [GETTING_STARTED.md](GETTING_STARTED.md) — first-time execution from your laptop (Terraform apply, inventory, SSH).
+- [README.md](README.md) — architecture diagram and documentation map.
+- [DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md) — pre-flight, step-by-step deploy, troubleshooting.
+- [ARCHITECTURE.md](ARCHITECTURE.md) — multi-AZ design and technology map.
 - [terraform/README.md](terraform/README.md) — module layout and Terraform contracts.
-- [ansible/README.md](ansible/README.md) — Ansible directory layout, inventory groups, commands.
+- [ansible/README.md](ansible/README.md) — playbook order, inventory, commands.
+- [gitops/README.md](gitops/README.md) — Argo CD after **`13-app-deployments.yml`**.
 
 ---
 
@@ -35,7 +38,7 @@ proxmox-private-cloud/
 │   ├── group_vars/            # Variables per group / global (all.yml, k8s.yml, …)
 │   ├── playbooks/             # 01–16 ordered entry points
 │   └── roles/                 # One role per major concern (see §6)
-├── GETTING_STARTED.md         # Step-by-step from workstation
+├── DEPLOYMENT_CHECKLIST.md  # Pre-flight + step-by-step deploy
 └── gitops/                    # Argo CD app manifests (after cluster + Argo CD exist)
 ```
 
@@ -203,7 +206,7 @@ Toggle pieces with **`backup_*_enabled`** in `group_vars/backups.yml`.
 | Role | Installs / configures |
 |------|------------------------|
 | **common**, **k8s** | `always`. |
-| **app_deployments** | **kubectl** path discovery; **Helm**; **namespace**; optional **Argo CD** (`deploy_argocd`) via **argo** Helm repo; optional **demo** nginx **Deployment**/**Service** YAML applied with kubectl. |
+| **app_deployments** | **kubectl** path discovery; **Helm**; optional **Argo CD** (`deploy_argocd`) via **argo** Helm repo with **Ingress** (`argocd_ingress_*`, default **`argocd.lab.local`** — requires **`07-ingress.yml`** first); optional **demo** nginx app. |
 
 ---
 
@@ -340,7 +343,7 @@ For a subset, follow the numbered intent in §7 above.
 
 ## 9. GitOps (after Kubernetes + Argo CD)
 
-The **`gitops/`** tree holds cluster-wide and app manifests for **Argo CD**. Deploy **Argo CD** first (**`13-app-deployments.yml`**), then point Argo at this repo/path. See [gitops/README.md](gitops/README.md).
+The **`gitops/`** tree holds cluster-wide and app manifests for **Argo CD**. Run **`07-ingress.yml`** then **`13-app-deployments.yml`** (Ingress UI default: **`http://argocd.lab.local`**). Set **`spec.source.repoURL`** in **`gitops/cluster/argocd/application-root.yaml`**. See [gitops/README.md](gitops/README.md).
 
 ---
 

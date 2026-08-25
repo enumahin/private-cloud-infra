@@ -1,5 +1,5 @@
 ---
-- hosts: databases:ci_cd:observability
+- hosts: databases:ci_cd
   become: true
   roles:
     - backups

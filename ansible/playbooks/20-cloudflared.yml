@@ -1,0 +1,38 @@
+---
+# Cloudflare Tunnel on bare-metal Proxmox (GitLab/registry/Sonar + Proxmox UI) +
+# in-cluster connector (Argo CD). Stops any leftover cloudflared on ci-cd.
+#
+# Prereqs: 03-ci-cd.yml, 07-ingress.yml, 13-app-deployments.yml;
+# tunnel credentials on Proxmox (or still on ci-cd for one-time migrate).
+# DNS: cloudflared tunnel route dns <name> server.alienworkspace.dev
+
+- hosts: ci_cd
+  become: true
+  tasks:
+    - name: Stop and disable leftover cloudflared on ci-cd (tunnel moved to Proxmox)
+      ansible.builtin.systemd:
+        name: cloudflared
+        state: stopped
+        enabled: false
+      failed_when: false
+      when: not (cloudflared_enabled | default(false) | bool)
+
+- hosts: proxmox
+  become: true
+  roles:
+    - common
+    - cloudflared
+
+- hosts: k8s_master
+  become: true
+  roles:
+    - common
+  tasks:
+    - name: Deploy in-cluster cloudflared connector for Argo CD
+      ansible.builtin.include_role:
+        name: cloudflared
+        tasks_from: k8s_connector.yml
+      when:
+        - groups['proxmox'] | default([]) | length > 0
+        - hostvars[groups['proxmox'][0]]['cloudflared_enabled'] | default(false) | bool
+        - hostvars[groups['proxmox'][0]]['cloudflared_argocd_use_k8s_connector'] | default(true) | bool

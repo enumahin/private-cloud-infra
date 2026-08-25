@@ -1,7 +1,11 @@
 ---
 dns_domain: "lab.local"
 dns_hosts:
-  - { name: "gitlab.lab.local", ip: "192.168.10.20" }
-  - { name: "grafana.lab.local", ip: "192.168.11.30" }
-  - { name: "api.lab.local", ip: "192.168.10.10" }
-  - { name: "registry.lab.local", ip: "192.168.10.20" }
+  - { name: "gitlab.lab.local", ip: "192.168.1.83" }
+  - { name: "grafana.lab.local", ip: "192.168.1.80" }
+  - { name: "api.lab.local", ip: "192.168.1.80" }
+  - { name: "registry.lab.local", ip: "192.168.1.83" }
+  # Argo CD LAN name → MetalLB ingress VIP (public: argocd.alienworkspace.dev).
+  - { name: "argo.lab.local", ip: "192.168.1.240" }
+  # EHR / UHP LAN name (Cloudflare public hostname is uhp.zhenus.com via tunnel).
+  - { name: "uhp.zhenus.local", ip: "192.168.1.80" }

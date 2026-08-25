@@ -1,0 +1,4 @@
+---
+# MetalLB L2 pool (playbooks/21-metallb.yml). Keep clear of DHCP and static host IPs.
+metallb_addresses:
+  - "192.168.1.240-192.168.1.250"

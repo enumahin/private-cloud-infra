@@ -8,7 +8,7 @@ import psycopg2
 
 # Multi-AZ defaults (db1=az1, db2=az2, db3=az3); override via env
 PRIMARY = os.environ.get("PRIMARY", "192.168.10.40")
-REPLICAS = os.environ.get("REPLICAS", "192.168.11.41,192.168.12.42").split(",")
+REPLICAS = os.environ.get("REPLICAS", "192.168.1.41,192.168.12.42").split(",")
 
 def check_replica(replica_ip):
     conn = psycopg2.connect(host=replica_ip, user="replicator", password="replica_pass", dbname="postgres")

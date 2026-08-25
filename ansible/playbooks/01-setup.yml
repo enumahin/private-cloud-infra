@@ -1,5 +1,6 @@
 ---
-- hosts: all
+# Guests only — Proxmox hypervisor is Debian/PVE (no software-properties-common) and is configured via 20-cloudflared.yml.
+- hosts: all:!proxmox
   become: true
   roles:
     - common

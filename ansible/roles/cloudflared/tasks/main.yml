@@ -1,0 +1,215 @@
+---
+- name: Skip cloudflared when disabled
+  ansible.builtin.meta: end_host
+  when: not (cloudflared_enabled | default(false) | bool)
+
+- name: Resolve cloudflared credentials file path
+  ansible.builtin.set_fact:
+    cloudflared_credentials_file_effective: >-
+      {{
+        (cloudflared_credentials_file | default('') | trim)
+        if (cloudflared_credentials_file | default('') | trim | length) > 0
+        else (cloudflared_credentials_dir ~ '/' ~ cloudflared_tunnel_id ~ '.json')
+      }}
+
+- name: Fail when cloudflared tunnel id is unset
+  ansible.builtin.fail:
+    msg: >-
+      Set cloudflared_tunnel_id in group_vars/proxmox.yml after
+      `cloudflared tunnel create {{ cloudflared_tunnel_name }}` on the **Proxmox** host.
+  when: (cloudflared_tunnel_id | default('') | trim | length) == 0
+
+- name: Ensure cloudflared credentials directory exists (systemd runs as root)
+  ansible.builtin.file:
+    path: "{{ cloudflared_credentials_dir }}"
+    state: directory
+    mode: "0700"
+
+- name: Stat cloudflared tunnel credentials
+  ansible.builtin.stat:
+    path: "{{ cloudflared_credentials_file_effective }}"
+  register: cloudflared_cred_stat
+
+- name: Discover tunnel credentials in user home directories
+  ansible.builtin.find:
+    paths:
+      - /root/.cloudflared
+      - /home
+    patterns:
+      - "{{ cloudflared_tunnel_id }}.json"
+    recurse: true
+    hidden: true
+    file_type: file
+  register: cloudflared_cred_search
+  when:
+    - (cloudflared_credentials_file | default('') | trim | length) == 0
+    - not cloudflared_cred_stat.stat.exists
+
+- name: Install tunnel credentials into root cloudflared dir when found elsewhere
+  ansible.builtin.copy:
+    src: "{{ item.path }}"
+    dest: "{{ cloudflared_credentials_dir }}/{{ cloudflared_tunnel_id }}.json"
+    mode: "0600"
+    remote_src: true
+  loop: "{{ cloudflared_cred_search.files | default([]) }}"
+  when:
+    - (cloudflared_credentials_file | default('') | trim | length) == 0
+    - (cloudflared_cred_search.files | default([]) | length) > 0
+    - not cloudflared_cred_stat.stat.exists
+  loop_control:
+    label: "{{ item.path }}"
+
+- name: Re-stat cloudflared tunnel credentials after local discovery
+  ansible.builtin.stat:
+    path: "{{ cloudflared_credentials_file_effective }}"
+  register: cloudflared_cred_stat
+  when:
+    - cloudflared_cred_search is defined
+    - not cloudflared_cred_search.skipped | default(false)
+    - (cloudflared_cred_search.files | default([]) | length) > 0
+
+- name: Migrate tunnel credentials from previous host when missing here
+  when:
+    - not cloudflared_cred_stat.stat.exists
+    - (cloudflared_credentials_migrate_from | default('') | trim | length) > 0
+    - cloudflared_credentials_migrate_from != inventory_hostname
+  block:
+    - name: Slurp credentials from migration source host
+      ansible.builtin.slurp:
+        src: "{{ cloudflared_credentials_dir }}/{{ cloudflared_tunnel_id }}.json"
+      delegate_to: "{{ cloudflared_credentials_migrate_from }}"
+      become: true
+      register: cloudflared_migrate_slurp
+      failed_when: false
+
+    - name: Write migrated credentials on this host
+      ansible.builtin.copy:
+        content: "{{ cloudflared_migrate_slurp.content | b64decode }}"
+        dest: "{{ cloudflared_credentials_dir }}/{{ cloudflared_tunnel_id }}.json"
+        mode: "0600"
+      when: cloudflared_migrate_slurp.content is defined
+      no_log: true
+
+    - name: Re-stat credentials after migration
+      ansible.builtin.stat:
+        path: "{{ cloudflared_credentials_file_effective }}"
+      register: cloudflared_cred_stat
+
+- name: Fail when tunnel credentials file is missing
+  ansible.builtin.fail:
+    msg: >-
+      Tunnel credentials not found at {{ cloudflared_credentials_file_effective }}.
+      On the **Proxmox** host as root:
+        cloudflared tunnel login
+        cloudflared tunnel create {{ cloudflared_tunnel_name }}
+      Or copy /root/.cloudflared/{{ cloudflared_tunnel_id }}.json from the old ci-cd install.
+      Set cloudflared_tunnel_id in group_vars/proxmox.yml, then:
+        cloudflared tunnel route dns {{ cloudflared_tunnel_name }} {{ cloudflared_gitlab_hostname }}
+        cloudflared tunnel route dns {{ cloudflared_tunnel_name }} {{ cloudflared_proxmox_hostname }}
+  when: not cloudflared_cred_stat.stat.exists
+
+- name: Install cloudflared package
+  ansible.builtin.apt:
+    name: cloudflared
+    state: present
+    update_cache: true
+  environment:
+    DEBIAN_FRONTEND: noninteractive
+  register: cloudflared_apt
+  failed_when: false
+
+- name: Install cloudflared from Cloudflare apt repository
+  when: cloudflared_apt is failed
+  block:
+    - name: Add Cloudflare apt signing key
+      ansible.builtin.get_url:
+        url: https://pkg.cloudflare.com/cloudflare-main.gpg
+        dest: /usr/share/keyrings/cloudflare-main.gpg
+        mode: "0644"
+
+    - name: Add Cloudflare apt repository
+      ansible.builtin.apt_repository:
+        repo: "deb [signed-by=/usr/share/keyrings/cloudflare-main.gpg] https://pkg.cloudflare.com/cloudflared {{ ansible_distribution_release }} main"
+        filename: cloudflared
+        state: present
+
+    - name: Install cloudflared package from repository
+      ansible.builtin.apt:
+        name: cloudflared
+        state: present
+        update_cache: true
+
+- name: Ensure cloudflared config directory exists
+  ansible.builtin.file:
+    path: "{{ cloudflared_config_path | dirname }}"
+    state: directory
+    mode: "0755"
+
+# Tunnel host must resolve uhp.zhenus.local (often not in public DNS; .local is LAN-only).
+- name: Map UHP local hostname on tunnel host (/etc/hosts)
+  ansible.builtin.lineinfile:
+    path: /etc/hosts
+    regexp: '^\S+\s+{{ cloudflared_uhp_local_hostname | regex_escape }}(\s|$)'
+    line: "{{ cloudflared_uhp_local_ip }} {{ cloudflared_uhp_local_hostname }}"
+    state: present
+  when:
+    - cloudflared_uhp_enabled | default(false) | bool
+    - cloudflared_uhp_manage_hosts_entry | default(true) | bool
+
+- name: Remind operator to create Cloudflare DNS route for UHP (zhenus.com zone)
+  ansible.builtin.debug:
+    msg: >-
+      One-time (needs cert.pem with rights on zhenus.com):
+      cloudflared tunnel route dns {{ cloudflared_tunnel_name }} {{ cloudflared_uhp_hostname }}
+      Or add Public Hostname {{ cloudflared_uhp_hostname }} in Zero Trust → Tunnels.
+  when: cloudflared_uhp_enabled | default(false) | bool
+
+- name: Render cloudflared tunnel config
+  ansible.builtin.template:
+    src: config.yml.j2
+    dest: "{{ cloudflared_config_path }}"
+    mode: "0644"
+  notify: Restart cloudflared
+
+- name: Validate cloudflared tunnel config
+  ansible.builtin.command:
+    argv:
+      - cloudflared
+      - tunnel
+      - --config
+      - "{{ cloudflared_config_path }}"
+      - ingress
+      - validate
+  changed_when: false
+
+- name: Install cloudflared systemd service
+  ansible.builtin.command:
+    argv:
+      - cloudflared
+      - service
+      - install
+  register: cloudflared_service_install
+  changed_when: cloudflared_service_install.rc == 0
+  failed_when: cloudflared_service_install.rc != 0 and ('already installed' not in (cloudflared_service_install.stderr | default('') | lower))
+
+- name: Ensure cloudflared systemd unit uses rendered config
+  ansible.builtin.systemd:
+    name: cloudflared
+    enabled: true
+    daemon_reload: true
+
+- name: Start cloudflared
+  ansible.builtin.systemd:
+    name: cloudflared
+    state: started
+
+- name: Show public service URLs
+  ansible.builtin.debug:
+    msg: >-
+      Cloudflare Tunnel (on {{ inventory_hostname }}):
+      https://{{ cloudflared_gitlab_hostname }},
+      https://{{ cloudflared_registry_hostname }},
+      https://{{ cloudflared_sonar_hostname }},
+      https://{{ cloudflared_proxmox_hostname }},
+      https://{{ cloudflared_argocd_hostname }},
+      {% if cloudflared_uhp_enabled | default(false) | bool %}https://{{ cloudflared_uhp_hostname }} → {{ cloudflared_uhp_origin }},{% endif %}

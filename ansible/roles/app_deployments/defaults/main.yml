@@ -1,5 +1,8 @@
 ---
 app_namespace: "apps"
+# EHR / UHP workloads (Argo CD Application destination). Created by this role when enabled.
+uhp_namespace: "uhp"
+create_uhp_namespace: true
 argocd_namespace: "argocd"
 argocd_release_name: "argocd"
 deploy_argocd: true
@@ -22,7 +25,15 @@ argocd_helm_repo_server_probe_argv:
   - repoServer.resources.requests.cpu=100m
   - --set
   - repoServer.resources.requests.memory=256Mi
-# Appended after probe argv; duplicate --set keys win (Helm last value).
+# Expose Argo CD UI via ingress-nginx (persistent; replaces kubectl port-forward). Requires playbooks/07-ingress.yml first.
+argocd_ingress_enabled: true
+argocd_ingress_hostname: "argocd.alienworkspace.dev"
+argocd_ingress_extra_hosts:
+  - argo.lab.local
+argocd_external_url: "https://argocd.alienworkspace.dev"
+argocd_ingress_class_name: nginx
+argocd_ingress_tls: false
+# Appended after probe + ingress argv; duplicate --set keys win (Helm last value).
 argocd_helm_extra_args: []
 # If true, remove a release left in pending-* (interrupted Helm) before deploy — same idea as ingress role.
 argocd_helm_clear_pending_release: true

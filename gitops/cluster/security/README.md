@@ -1,7 +1,5 @@
-# Security (Falco, Kyverno, Trivy)
+# Cluster security
 
-- **Falco** / **Tetragon**: runtime security; deploy via Helm in this namespace.
-- **Kyverno**: policy engine; deploy via Helm, policies in gitops/cluster/security/policies.
-- **Trivy**: image scanning in GitLab CI; optional in-cluster cron for image scans.
+Placeholder for Falco, Kyverno, and policy manifests. Image scanning in CI is documented in the main **[ARCHITECTURE.md](../../../ARCHITECTURE.md)** technology map.
 
-Add Helm-based Applications or manifests here.
+Parent: [../../README.md](../../README.md)

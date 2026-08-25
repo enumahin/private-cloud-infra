@@ -207,23 +207,132 @@
     name: kubectl
     state: present
 
-- name: Verify Vault API is reachable from this host (vault_address)
+# Node OS cannot resolve *.svc.cluster.local (CoreDNS is in-cluster). Port-forward to localhost for vault CLI.
+- name: Decide whether to use kubectl port-forward for Vault API
+  ansible.builtin.set_fact:
+    vault_port_forward_needed: >-
+      {{
+        (vault_use_kubectl_port_forward | bool)
+        or ('.svc.cluster.local' in (vault_address | default('')))
+      }}
+
+- name: Set effective Vault address for CLI/API from this host
+  ansible.builtin.set_fact:
+    vault_address_effective: >-
+      {{
+        ('http://127.0.0.1:' ~ (vault_port_forward_local_port | string))
+        if (vault_port_forward_needed | bool)
+        else (vault_address | trim | regex_replace('/+$', ''))
+      }}
+
+- name: Stop any stale Vault port-forward on the local port
+  ansible.builtin.shell: |
+    set -euo pipefail
+    pids="$(ss -lptn "sport = :{{ vault_port_forward_local_port }}" 2>/dev/null | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | sort -u || true)"
+    for p in $pids; do kill "$p" 2>/dev/null || true; done
+    pkill -f "kubectl.*port-forward.*{{ vault_port_forward_service }}.*{{ vault_port_forward_local_port }}" 2>/dev/null || true
+    sleep 1
+  args:
+    executable: /bin/bash
+  when: vault_port_forward_needed | bool
+  changed_when: false
+  failed_when: false
+
+- name: Check that in-cluster Vault Service exists before port-forward
+  ansible.builtin.command: >
+    kubectl --kubeconfig {{ vault_kubeconfig }}
+    -n {{ vault_port_forward_namespace }}
+    get svc {{ vault_port_forward_service }}
+    -o name
+  register: vault_svc_check
+  changed_when: false
+  failed_when: false
+  when: vault_port_forward_needed | bool
+
+- name: Fail when Vault Service is missing (09 does not install Vault)
+  ansible.builtin.fail:
+    msg: >-
+      No Service {{ vault_port_forward_namespace }}/{{ vault_port_forward_service }} on the cluster.
+      Playbook 09-vault-k8s.yml only configures Kubernetes auth — it does not deploy Vault.
+      Deploy Vault first (Helm/GitOps), or skip 09 for now.
+      Quick lab option on k8s-master:
+        helm repo add hashicorp https://helm.releases.hashicorp.com
+        helm upgrade --install vault hashicorp/vault -n vault --create-namespace --set server.dev.enabled=true
+      Then set vault_token / vault_lab_root_token to the printed root token (dev mode often uses "root").
+  when:
+    - vault_port_forward_needed | bool
+    - vault_svc_check.rc | default(1) | int != 0
+
+- name: Start kubectl port-forward to in-cluster Vault
+  ansible.builtin.shell: |
+    set -euo pipefail
+    nohup kubectl --kubeconfig "{{ vault_kubeconfig }}" -n "{{ vault_port_forward_namespace }}" \
+      port-forward "svc/{{ vault_port_forward_service }}" \
+      "{{ vault_port_forward_local_port }}:{{ vault_port_forward_remote_port }}" \
+      >/tmp/vault-k8s-port-forward.log 2>&1 &
+    echo $!
+  args:
+    executable: /bin/bash
+  register: vault_port_forward_pid
+  when: vault_port_forward_needed | bool
+  changed_when: true
+
+- name: Wait until Vault answers via port-forward
   ansible.builtin.uri:
-    url: "{{ (vault_address | trim | regex_replace('/+$', '')) }}/v1/sys/health"
+    url: "{{ vault_address_effective }}/v1/sys/health"
     method: GET
     status_code: [200, 429, 472, 473, 501, 503]
     timeout: "{{ vault_connect_timeout | int }}"
-    validate_certs: "{{ vault_address is search('https://') }}"
+    validate_certs: false
+  register: vault_port_forward_health
+  until: vault_port_forward_health is succeeded
+  retries: "{{ vault_port_forward_ready_seconds | int }}"
+  delay: 1
+  when: vault_port_forward_needed | bool
+
+- name: Show port-forward log when Vault still unreachable
+  ansible.builtin.slurp:
+    src: /tmp/vault-k8s-port-forward.log
+  register: vault_pf_log
+  when:
+    - vault_port_forward_needed | bool
+    - vault_port_forward_health is defined
+    - vault_port_forward_health is failed
+  failed_when: false
+
+- name: Fail with port-forward diagnostics
+  ansible.builtin.fail:
+    msg: >-
+      Port-forward to Vault failed (connection refused on {{ vault_address_effective }}).
+      Log: {{ (vault_pf_log.content | default('') | b64decode) if (vault_pf_log.content is defined) else '(no log)' }}
+      Check: kubectl -n {{ vault_port_forward_namespace }} get pods,svc
+  when:
+    - vault_port_forward_needed | bool
+    - vault_port_forward_health is defined
+    - vault_port_forward_health is failed
+
+- name: Verify Vault API is reachable from this host
+  ansible.builtin.uri:
+    url: "{{ vault_address_effective }}/v1/sys/health"
+    method: GET
+    status_code: [200, 429, 472, 473, 501, 503]
+    timeout: "{{ vault_connect_timeout | int }}"
+    validate_certs: "{{ vault_address_effective is search('https://') }}"
   register: vault_uri_check
   failed_when: false
+  when: not (vault_port_forward_needed | bool)
 
 - name: Fail with guidance when Vault is not reachable
   ansible.builtin.fail:
     msg: >-
-      Cannot reach Vault at {{ vault_address }} from {{ inventory_hostname }} ({{ vault_uri_check.msg | default('no response') }}).
-      Set `vault_address` in group_vars/vault_k8s.yml to a base URL the control plane can reach (Vault node IP:8200, LB, or
-      http://127.0.0.1:8200 if Vault listens on the same host). Fix routing/firewall so TCP to that listener works.
-  when: vault_uri_check is failed
+      Cannot reach Vault at {{ vault_address_effective }} from {{ inventory_hostname }}
+      ({{ (vault_port_forward_health.msg | default(vault_uri_check.msg | default('no response'))) }}).
+      Ensure Vault is running in namespace {{ vault_port_forward_namespace }} (svc/{{ vault_port_forward_service }}),
+      or set vault_address to a URL the node can reach and vault_use_kubectl_port_forward: false.
+      Node OS cannot resolve *.svc.cluster.local — use port-forward (default) or ClusterIP/NodePort/Ingress.
+  when: >-
+    (vault_port_forward_needed | bool and vault_port_forward_health is defined and vault_port_forward_health is failed)
+    or (not (vault_port_forward_needed | bool) and vault_uri_check is defined and vault_uri_check is failed)
 
 - name: Fail when Vault token is missing (vault write requires a privileged token)
   ansible.builtin.fail:
@@ -232,78 +341,93 @@
       and write auth/kubernetes/config. For observability Vault in -dev, match -dev-root-token-id on the Vault container.
   when: (vault_token | default('') | trim | length) == 0
 
-- name: Get Kubernetes API server endpoint
-  ansible.builtin.shell: |
-    kubectl --kubeconfig "{{ vault_kubeconfig }}" config view --raw --minify --flatten -o jsonpath='{.clusters[0].cluster.server}'
-  args:
-    executable: /bin/bash
-  register: kube_api_server
-  changed_when: false
+- name: Configure Vault Kubernetes auth (CLI via effective address)
+  block:
+    - name: Get Kubernetes API server endpoint
+      ansible.builtin.shell: |
+        kubectl --kubeconfig "{{ vault_kubeconfig }}" config view --raw --minify --flatten -o jsonpath='{.clusters[0].cluster.server}'
+      args:
+        executable: /bin/bash
+      register: kube_api_server
+      changed_when: false
 
-- name: Get service account JWT for Vault auth
-  ansible.builtin.shell: |
-    kubectl --kubeconfig "{{ vault_kubeconfig }}" -n {{ vault_namespace }} create token {{ vault_service_account }}
-  args:
-    executable: /bin/bash
-  register: vault_sa_jwt
-  changed_when: false
+    - name: Get service account JWT for Vault auth
+      ansible.builtin.shell: |
+        kubectl --kubeconfig "{{ vault_kubeconfig }}" -n {{ vault_namespace }} create token {{ vault_service_account }}
+      args:
+        executable: /bin/bash
+      register: vault_sa_jwt
+      changed_when: false
 
-# Vault outside the cluster has no /var/run/secrets/kubernetes.io/serviceaccount/ca.crt; it needs kubernetes_ca_cert explicitly.
-- name: Stage Kubernetes API CA PEM for Vault (kubeadm path or kubeconfig)
-  ansible.builtin.shell: |
-    set -euo pipefail
-    out="/root/.vault-k8s-kube-ca.crt"
-    kubeconf="{{ vault_kubeconfig }}"
-    pki="{{ vault_kubernetes_ca_cert_path }}"
-    if [ -r "$pki" ]; then
-      install -m 600 "$pki" "$out"
-    else
-      b64="$(kubectl --kubeconfig "$kubeconf" config view --raw --minify --flatten -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' 2>/dev/null || true)"
-      if [ -n "${b64}" ]; then
-        printf '%s' "$b64" | base64 -d > "$out"
-        chmod 600 "$out"
-      else
-        cafile="$(kubectl --kubeconfig "$kubeconf" config view --raw --minify --flatten -o jsonpath='{.clusters[0].cluster.certificate-authority}' 2>/dev/null || true)"
-        if [ -n "${cafile}" ] && [ -r "${cafile}" ]; then
-          install -m 600 "${cafile}" "$out"
+    # Vault outside the cluster has no /var/run/secrets/kubernetes.io/serviceaccount/ca.crt; it needs kubernetes_ca_cert explicitly.
+    - name: Stage Kubernetes API CA PEM for Vault (kubeadm path or kubeconfig)
+      ansible.builtin.shell: |
+        set -euo pipefail
+        out="/root/.vault-k8s-kube-ca.crt"
+        kubeconf="{{ vault_kubeconfig }}"
+        pki="{{ vault_kubernetes_ca_cert_path }}"
+        if [ -r "$pki" ]; then
+          install -m 600 "$pki" "$out"
         else
-          echo "Could not resolve Kubernetes API CA (expected ${pki}, certificate-authority-data, or certificate-authority in kubeconfig)." >&2
-          exit 1
+          b64="$(kubectl --kubeconfig "$kubeconf" config view --raw --minify --flatten -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' 2>/dev/null || true)"
+          if [ -n "${b64}" ]; then
+            printf '%s' "$b64" | base64 -d > "$out"
+            chmod 600 "$out"
+          else
+            cafile="$(kubectl --kubeconfig "$kubeconf" config view --raw --minify --flatten -o jsonpath='{.clusters[0].cluster.certificate-authority}' 2>/dev/null || true)"
+            if [ -n "${cafile}" ] && [ -r "${cafile}" ]; then
+              install -m 600 "${cafile}" "$out"
+            else
+              echo "Could not resolve Kubernetes API CA (expected ${pki}, certificate-authority-data, or certificate-authority in kubeconfig)." >&2
+              exit 1
+            fi
+          fi
         fi
-      fi
-    fi
-    printf '%s\n' "$out"
-  args:
-    executable: /bin/bash
-  register: vault_kube_ca_staged
-  changed_when: true
+        printf '%s\n' "$out"
+      args:
+        executable: /bin/bash
+      register: vault_kube_ca_staged
+      changed_when: true
 
-- name: Enable Vault Kubernetes auth backend
-  shell: vault auth enable {{ vault_auth_path }} || true
-  environment:
-    VAULT_ADDR: "{{ vault_address }}"
-    VAULT_TOKEN: "{{ vault_token }}"
+    - name: Enable Vault Kubernetes auth backend
+      shell: vault auth enable {{ vault_auth_path }} || true
+      environment:
+        VAULT_ADDR: "{{ vault_address_effective }}"
+        VAULT_TOKEN: "{{ vault_token }}"
 
-- name: Configure Vault Kubernetes auth
-  ansible.builtin.shell: |
-    set -euo pipefail
-    vault write "auth/{{ vault_auth_path }}/config" \
-      token_reviewer_jwt="{{ vault_sa_jwt.stdout | trim }}" \
-      kubernetes_host="{{ kube_api_server.stdout | trim }}" \
-      kubernetes_ca_cert=@{{ vault_kube_ca_staged.stdout | trim }}
-  args:
-    executable: /bin/bash
-  environment:
-    VAULT_ADDR: "{{ vault_address }}"
-    VAULT_TOKEN: "{{ vault_token }}"
+    - name: Configure Vault Kubernetes auth
+      ansible.builtin.shell: |
+        set -euo pipefail
+        vault write "auth/{{ vault_auth_path }}/config" \
+          token_reviewer_jwt="{{ vault_sa_jwt.stdout | trim }}" \
+          kubernetes_host="{{ kube_api_server.stdout | trim }}" \
+          kubernetes_ca_cert=@{{ vault_kube_ca_staged.stdout | trim }}
+      args:
+        executable: /bin/bash
+      environment:
+        VAULT_ADDR: "{{ vault_address_effective }}"
+        VAULT_TOKEN: "{{ vault_token }}"
 
-- name: Configure Vault role for app secret injection
-  shell: >
-    vault write auth/{{ vault_auth_path }}/role/{{ vault_role_name }}
-    bound_service_account_names={{ vault_service_account }}
-    bound_service_account_namespaces={{ vault_namespace }}
-    policies=default
-    ttl=1h
-  environment:
-    VAULT_ADDR: "{{ vault_address }}"
-    VAULT_TOKEN: "{{ vault_token }}"
+    - name: Configure Vault role for app secret injection
+      shell: >
+        vault write auth/{{ vault_auth_path }}/role/{{ vault_role_name }}
+        bound_service_account_names={{ vault_service_account }}
+        bound_service_account_namespaces={{ vault_namespace }}
+        policies=default
+        ttl=1h
+      environment:
+        VAULT_ADDR: "{{ vault_address_effective }}"
+        VAULT_TOKEN: "{{ vault_token }}"
+  always:
+    - name: Stop Vault port-forward started by this role
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if [ -n "{{ vault_port_forward_pid.stdout | default('') | trim }}" ]; then
+          kill "{{ vault_port_forward_pid.stdout | trim }}" 2>/dev/null || true
+        fi
+        pkill -f "kubectl.*port-forward.*{{ vault_port_forward_service }}.*{{ vault_port_forward_local_port }}" 2>/dev/null || true
+      args:
+        executable: /bin/bash
+      when: vault_port_forward_needed | bool
+      changed_when: false
+      failed_when: false

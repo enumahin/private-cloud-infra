@@ -108,6 +108,21 @@
   loop: "{{ security_open_ports | default([22]) | unique }}"
   when: (security_open_ports | default([22]) | length) > 0
 
+- name: Allow extra UDP ports in UFW (e.g. Flannel VXLAN)
+  community.general.ufw:
+    rule: allow
+    port: "{{ item | string }}"
+    proto: udp
+  loop: "{{ security_open_udp_ports | default([]) | unique }}"
+  when: (security_open_udp_ports | default([]) | length) > 0
+
+- name: Allow traffic from pod/service CIDRs (CNI / CoreDNS)
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ item }}"
+  loop: "{{ security_ufw_allow_from_cidrs | default([]) | unique }}"
+  when: (security_ufw_allow_from_cidrs | default([]) | length) > 0
+
 # Kubernetes: apiserver reaches kubelet :10250 on workers for kubectl logs/exec/port-forward (UFW must allow from control plane).
 - name: Kubernetes workers — allow kubelet TCP 10250 from control plane host(s)
   community.general.ufw:
@@ -122,6 +137,7 @@
     - (groups['k8s_master'] | default([]) | length) > 0
 
 # Without this, UFW often blocks forwarded traffic to Docker bridge (published ports); ufw allow 80/tcp is not enough.
+# Also required on Kubernetes nodes so pods can reach ClusterIP services (e.g. CoreDNS 10.96.0.10).
 - name: UFW — set DEFAULT_FORWARD_POLICY=ACCEPT for Docker published ports (remote → container)
   ansible.builtin.lineinfile:
     path: /etc/default/ufw

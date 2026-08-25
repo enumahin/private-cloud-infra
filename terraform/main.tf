@@ -45,13 +45,16 @@ module "vpc" {
 module "subnet" {
   source = "./modules/subnet"
 
-  k8s_master_ip  = var.k8s_master_ip
-  k8s_worker1_ip = var.k8s_worker1_ip
-  k8s_worker2_ip = var.k8s_worker2_ip
+  k8s_master_ip    = var.k8s_master_ip
+  k8s_worker1_ip   = var.k8s_worker1_ip
+  k8s_worker2_ip   = var.k8s_worker2_ip
+  k8s_worker_count = var.k8s_worker_count
 
   ci_cd_ip      = var.ci_cd_ip
   obs_ip        = var.obs_ip
   localstack_ip = var.localstack_ip
+
+  create_observability_vm = var.create_observability_vm
 
   db1_ip = var.db1_ip
   db2_ip = var.db2_ip
@@ -109,6 +112,9 @@ module "instance" {
   k8s_worker_ram   = var.k8s_worker_ram
   k8s_worker_cores = var.k8s_worker_cores
   k8s_worker_disk  = var.k8s_worker_disk
+  k8s_worker_count = var.k8s_worker_count
+
+  create_observability_vm = var.create_observability_vm
 
   ci_cd_ram   = var.ci_cd_ram
   ci_cd_cores = var.ci_cd_cores
@@ -147,14 +153,25 @@ moved {
   to   = module.instance.proxmox_vm_qemu.k8s_master
 }
 
+# Chain: root → module (pre-count) → module[0] after count was added.
 moved {
   from = proxmox_vm_qemu.k8s_worker1
   to   = module.instance.proxmox_vm_qemu.k8s_worker1
 }
 
 moved {
+  from = module.instance.proxmox_vm_qemu.k8s_worker1
+  to   = module.instance.proxmox_vm_qemu.k8s_worker1[0]
+}
+
+moved {
   from = proxmox_vm_qemu.k8s_worker2
   to   = module.instance.proxmox_vm_qemu.k8s_worker2
+}
+
+moved {
+  from = module.instance.proxmox_vm_qemu.k8s_worker2
+  to   = module.instance.proxmox_vm_qemu.k8s_worker2[0]
 }
 
 moved {
@@ -165,6 +182,11 @@ moved {
 moved {
   from = proxmox_vm_qemu.observability
   to   = module.instance.proxmox_vm_qemu.observability
+}
+
+moved {
+  from = module.instance.proxmox_vm_qemu.observability
+  to   = module.instance.proxmox_vm_qemu.observability[0]
 }
 
 # Renamed module db_lb → lb and resource proxmox_lxc.db_lb → lb (general-purpose LB LXC).

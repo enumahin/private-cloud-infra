@@ -6,6 +6,11 @@ output "k8s_worker_ips" {
   value = module.subnet.k8s_worker_ips
 }
 
+output "k8s_worker_count" {
+  description = "Number of k8s-worker VMs provisioned (see var.k8s_worker_count)"
+  value       = var.k8s_worker_count
+}
+
 output "ci_cd_ip" {
   value = module.subnet.ci_cd_ip
 }
@@ -43,7 +48,7 @@ output "observability_az" {
 }
 
 output "localstack_az" {
-  value = "az2"
+  value = "az1"
 }
 
 output "postgres_primary_ip" {

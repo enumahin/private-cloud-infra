@@ -25,15 +25,20 @@
     line: "registry_external_url '{{ gitlab_registry_external_url }}'"
     create: true
 
-- name: Configure GitLab registry listen port
+# Mirror cicd TLS-at-proxy: registry_external_url is https:// (Cloudflare), but
+# registry_nginx must serve plain HTTP on gitlab_registry_port for cloudflared/LAN.
+- name: Configure GitLab registry listen port (HTTP behind TLS proxy)
   ansible.builtin.blockinfile:
     path: "{{ gitlab_config_path }}"
     create: true
     marker: "# {mark} ANSIBLE MANAGED REGISTRY"
     block: |
+      registry['enable'] = true
       gitlab_rails['registry_enabled'] = true
       registry_nginx['enable'] = true
       registry_nginx['listen_port'] = {{ gitlab_registry_port }}
+      registry_nginx['listen_https'] = false
+      registry_nginx['redirect_http_to_https'] = false
 
 # Match cicd role: same DOCKER_* so CLI sees the same daemon/socket as docker_container.
 - name: Start GitLab container if present (stopped after reboot, disk pressure, or failed healthcheck)

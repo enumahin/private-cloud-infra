@@ -24,12 +24,29 @@ gitlab_https_port: 443
 gitlab_ssh_port: 2222
 # GitLab Container Registry (nginx inside container); must match registry_config + UFW. Publish host:container.
 gitlab_registry_port: 5050
+# Behind Cloudflare / reverse proxies: registry relative URLs (REGISTRY_HTTP_RELATIVEURLS).
+# Applied via GITLAB_OMNIBUS_CONFIG (new containers) and gitlab.rb blockinfile + reconfigure (existing).
+gitlab_registry_http_relativeurls: true
 # Omnibus external_url — must match the URL users type in the browser (http://<ip-or-dns>). If unset, defaults to http://<ansible_default_ipv4.address>. Wrong/missing URL often causes a blank GitLab UI (Vue assets/API base mismatch).
 gitlab_external_url: ""
+# true when TLS terminates at Cloudflare/nginx (external_url may be https:// while Omnibus listens on HTTP :80).
+gitlab_tls_terminated_at_proxy: false
 # GitLab recommends ≥256m for webpack/Puma; low shm can contribute to odd UI failures.
 gitlab_docker_shm_size: "256m"
 # Safe default memory cap for shared CI/CD VMs; tune up on larger hosts.
 gitlab_memory_limit: "4g"
+# Omnibus memory-constrained profile (lab / small CI VM). See:
+# https://docs.gitlab.com/omnibus/settings/memory_constrained_envs/
+# Applied via GITLAB_OMNIBUS_CONFIG (new containers) and a gitlab.rb blockinfile + reconfigure (existing).
+gitlab_memory_constrained: true
+gitlab_puma_worker_processes: 0
+gitlab_sidekiq_concurrency: 10
+gitlab_pages_enable: false
+gitlab_prometheus_monitoring_enable: false
+# Extra exporter / KAS disables when gitlab_memory_constrained (official constrained-env list).
+gitlab_memory_constrained_disable_exporters: true
+# jemalloc: release unused memory sooner (slight CPU tradeoff).
+gitlab_memory_constrained_malloc: true
 # Wait for /srv/gitlab/config/gitlab.rb before patching external_url (disable if GitLab is intentionally absent).
 cicd_wait_for_gitlab_config: true
 # Before gitlab-ctl reconfigure: wait until no cinc-client is running (avoids "Cinc Client is running" / overlapping runs).
@@ -53,6 +70,8 @@ sonarqube_memory_limit: "2g"
 sonarqube_web_java_opts: "-Xms512m -Xmx1024m"
 sonarqube_ce_java_opts: "-Xms512m -Xmx1024m"
 sonarqube_search_java_opts: "-Xms512m -Xmx1024m"
+# Public base URL when behind Cloudflare/reverse proxy (SONAR_CORE_SERVERBASEURL). Empty = Sonar auto-detect from request.
+sonarqube_server_base_url: ""
 # Appended to SONAR_SEARCH_JAVAOPTS (embedded Elasticsearch). Lab/small-disk only: relax allocation watermarks.
 # Does not replace freeing disk — if the filesystem is full, ES still fails to write under data/es8 (e.g. cannot create config dir).
 # Example (Ubuntu ~25G root): '-Ecluster.routing.allocation.disk.watermark.low=92% -Ecluster.routing.allocation.disk.watermark.high=96% -Ecluster.routing.allocation.disk.watermark.flood_stage=97%'

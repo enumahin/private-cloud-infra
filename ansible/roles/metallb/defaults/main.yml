@@ -1,0 +1,18 @@
+---
+metallb_namespace: metallb-system
+metallb_release_name: metallb
+metallb_chart_repo: "https://metallb.github.io/metallb"
+metallb_chart_ref: "metallb/metallb"
+metallb_kubeconfig: "/etc/kubernetes/admin.conf"
+metallb_helm_timeout: "15m"
+metallb_helm_clear_pending_release: true
+metallb_helm_extra_args: []
+
+# L2 pool advertised on the LAN (unused IPs; do not overlap DHCP/static hosts).
+metallb_pool_name: lan-pool
+metallb_l2_name: lan-l2
+metallb_addresses:
+  - "192.168.1.240-192.168.1.250"
+
+metallb_wait_crds_timeout: "120s"
+metallb_wait_deploy_timeout: "300s"

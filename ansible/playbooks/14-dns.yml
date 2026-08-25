@@ -1,5 +1,5 @@
 ---
-- hosts: observability
+- hosts: dns
   become: true
   roles:
     - common

@@ -1,6 +1,6 @@
 ---
 # Used by manual kubeadm join fallback; override in group_vars/k8s.yml to match k8s-master ansible_host / Terraform.
-k8s_master_host: "192.168.10.10"
+k8s_master_host: "192.168.1.80"
 k8s_join_token: ""
 k8s_ca_cert_hash: ""
 

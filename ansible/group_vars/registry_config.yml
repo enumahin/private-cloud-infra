@@ -1,3 +1,4 @@
 ---
-gitlab_registry_external_url: "http://registry.lab.local:5050"
+# Public registry URL (Cloudflare Tunnel → ci-cd :5050). Must match tunnel DNS hostname.
+gitlab_registry_external_url: "https://gitlab-registry.alienworkspace.dev"
 gitlab_registry_port: 5050

@@ -33,7 +33,7 @@ Core host groups:
 - `k8s_master`: Kubernetes control-plane node
 - `k8s_workers`: Kubernetes worker nodes
 - `ci_cd`: GitLab/SonarQube node
-- `observability`: monitoring and platform security tooling node
+- `observability`: optional Docker stack host (disabled by default; prefer GitOps in-cluster obs)
 - `localstack`: LocalStack node
 - `databases`: PostgreSQL HA nodes (etcd + Patroni + HAProxy on db1–db3)
 - `loadbalancer`: optional LXC (**`db-lb`**) with front HAProxy to the DB tier first (Terraform **`lb_ip`**; extend role for more services later)
@@ -51,7 +51,7 @@ Base platform:
 1. `01-setup.yml` - common packages and Docker
 2. `02-k8s.yml` - kubeadm/kubelet/kubectl and cluster node prep
 3. `03-ci-cd.yml` - CI/CD services
-4. `04-observability.yml` - metrics/security observability stack
+4. `04-observability.yml` - optional Docker obs VM stack (skip by default; use GitOps in-cluster)
 5. `05-databases.yml` - PostgreSQL HA (etcd + Patroni + HAProxy)
 6. `06-localstack.yml` - LocalStack service VM
 
@@ -70,6 +70,7 @@ Enterprise layers:
 17. `17-keycloak.yml` - Keycloak (Bitnami Helm chart; OIDC/identity)
 18. `18-loadbalancer.yml` - HAProxy LXC in front of db1–db3 (`terraform` module **`lb`**)
 19. `19-app-postgres-bootstrap.yml` - app DBs/users on Patroni (**default:** **`lb_ip`:`postgres_apps_lb_port`** through **`18-loadbalancer.yml`**; set **`postgres_apps_bootstrap_use_lb_vip: false`** to use only the first DB node’s **`:5000`**.)
+20. `20-cloudflared.yml` - Cloudflare Tunnel on **Proxmox** (GitLab, registry, Sonar, Proxmox UI) + in-cluster Argo CD connector
 
 ## Prerequisites
 
@@ -96,7 +97,7 @@ ansible-galaxy collection install community.general community.docker community.p
 
 - `inventory/terraform_inventory.py` reads `terraform output -json` (set **`TF_DIR`** if Terraform is not at `../terraform`). It sets `ansible_host` for each node and passes **`postgres_primary_ip`** into `all` vars.
 - **`group_vars/k8s.yml`** sets **`k8s_master_host`** and **`k8s_apiserver_advertise_address`** from **`k8s-master`’s `ansible_host`** so `kubeadm init` and join commands match Terraform/static inventory (avoids the API being advertised on the wrong NIC).
-- **`group_vars/vault_k8s.yml`** sets **`vault_address`** to `http://<observability-vm ansible_host>:8200` (Vault runs in Docker on the observability host). Override if Vault is elsewhere.
+- **`group_vars/vault_k8s.yml`** sets **`vault_address`** to in-cluster Vault (`http://vault.vault.svc.cluster.local:8200`). Override if Vault is elsewhere (or enable `create_observability_vm` and point at that host:8200).
 
 ## Role notes (quick reference)
 
@@ -120,7 +121,7 @@ Ansible behavior is driven by **variables**. The usual layers are:
 | **`host_vars/<hostname>.yml`** | Overrides for a single machine (optional). |
 | **`ansible-vault`**-encrypted files or **`--extra-vars`** | Secrets and one-off overrides (preferred for passwords and API keys). |
 
-**Align IPs and DNS with inventory.** Many `group_vars` files contain **example lab IPs** (e.g. `192.168.10.x` / `192.168.11.x`). If you use **`inventory/terraform_inventory.py`**, set **`ansible_host`** from Terraform outputs and update **`group_vars/dns.yml`**, **`group_vars/storage.yml`** (`storage_nfs_server`), **`group_vars/openstack_integration.yml`**, and any URL that still points at a placeholder so they match your real nodes.
+**Align IPs and DNS with inventory.** Defaults use **`192.168.1.80–87`**. If you use **`inventory/terraform_inventory.py`**, `ansible_host` comes from Terraform outputs; keep **`group_vars/dns.yml`**, **`group_vars/storage.yml`**, and related URLs in sync.
 
 | File (under `group_vars/`) | What it configures |
 |----------------------------|-------------------|
@@ -130,7 +131,8 @@ Ansible behavior is driven by **variables**. The usual layers are:
 | **`storage.yml`** | NFS server and export path for the **StorageClass** (`storage_nfs_server`, `storage_nfs_path`, `storage_class_name`). |
 | **`vault_k8s.yml`** | **`vault_address`**, Vault K8s auth path/role/namespace (Vault HTTP API must be reachable from `k8s-master`). |
 | **`observability.yml`** | Prometheus, Grafana, Vault **container images** and **host ports** (Docker on `observability`). |
-| **`ci_cd.yml`** | GitLab and SonarQube images (**`sonarqube:community`** = current Community Build), **`gitlab_data_dir`**, **`sonarqube_data_dir`** (bind mounts under **`/srv/sonarqube`**). |
+| **`ci_cd.yml`** | GitLab/Sonar images and data dirs; **`gitlab_external_url`** / **`sonarqube_server_base_url`** (`*.alienworkspace.dev`). Tunnel vars live in **`group_vars/proxmox.yml`**. |
+| **`proxmox.yml`** | Cloudflare Tunnel on bare-metal PVE (**`cloudflared_*`**, **`20-cloudflared.yml`**); origins → ci-cd LAN + `https://127.0.0.1:8006`. |
 | **`databases.yml`** | Postgres version; Patroni/etcd/HAProxy; `security_hardening_packages_audit: []` for LXCs. |
 | **`localstack.yml`** | LocalStack image, **`localstack_edge_port`** (default **4566**), data dir; **`security_open_ports`** includes SSH + edge port; **`security_ufw_allow_forward_for_docker`** for published port access. |
 | **`dns.yml`** | **`dns_domain`**, static records for GitLab/Grafana/API/registry (edit IPs to match inventory). |
@@ -138,7 +140,7 @@ Ansible behavior is driven by **variables**. The usual layers are:
 | **`keycloak.yml`** | Keycloak admin/DB passwords, **`keycloak_ingress_hostname`** / **`keycloak_ingress_enabled`** (see **`roles/keycloak/defaults/main.yml`**). |
 | **`registry_config.yml`** | GitLab registry external URL and port. |
 | **`openstack_integration.yml`** | **`openstack_auth_url`**, region, **`openstack_cloud_name`** (matches `clouds.yaml` on `ci-cd`). |
-| **`app_deployments.yml`** | Argo CD on/off, sample app, **`app_namespace`**. |
+| **`app_deployments.yml`** | Argo CD on/off, **`argocd_ingress_*`**, sample app, **`app_namespace`**. |
 | **`backups.yml`** | Backup roots, retention, what to include. |
 | **`security_hardening.yml`** | SSH and UFW-related knobs (see role defaults for the full set). |
 | **`loadbalancer.yml`** | Front HAProxy only on **`db-lb`**; **`lb_listen_port`** / **`lb_ufw_client_cidr`**. |
@@ -153,7 +155,7 @@ Run checks from a machine that can **SSH** to the VMs (your workstation) and, wh
 |-------------------|---------|-------------------------|
 | **`01-setup.yml`** | Base OS + Docker | `ansible all -m ping`; on a host with Docker: `docker run --rm hello-world`. |
 | **`02-k8s.yml`** | Kubernetes | On `k8s-master`: `sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes -o wide` (expect **Ready**). |
-| **`03-ci-cd.yml`** | GitLab / SonarQube | Browser: **`http://<ci-cd ansible_host>`** (or **`https://gitlab.lab.local`** if DNS points to `ci-cd`). SonarQube: **`http://<ci-cd>:9000`**. With **`apps_postgres_via_lb`**, Sonar uses **`SONAR_JDBC_*`** to **`lb_ip:5000`**; the role **removes** an existing **`sonarqube`** container that **lacks** those env vars so it is **recreated** (old embedded-DB containers would not get JDBC otherwise). |
+| **`03-ci-cd.yml`** | GitLab / SonarQube | **`https://gitlab.alienworkspace.dev`**, **`https://sonar.alienworkspace.dev`** (Cloudflare Tunnel after **`20-cloudflared.yml`**). LAN: **`http://<ci-cd>`** / **`:9000`**. |
 | **`04-observability.yml`** | Prometheus / Grafana / Vault (Docker) | **`http://<observability>:9090`** (Prometheus), **`http://<observability>:3000`** (Grafana), **`http://<observability>:8200`** (Vault UI if enabled in image). |
 | **`05-databases.yml`** | PostgreSQL HA | Any DB node: `PGPASSWORD=… psql -h 127.0.0.1 -p 5000 -U postgres -c 'select 1'` (HAProxy → current primary); `sudo -u postgres /opt/patroni/venv/bin/patronictl -c /etc/patroni/patroni.yml list`. |
 | **`06-localstack.yml`** | LocalStack | Role sets **`ACTIVATE_PRO=0`** for the unified image (no token); optional **`localstack_auth_token`** in **`group_vars`** / Vault. After changing env, recreate the container (`docker rm -f localstack`) and re-run. `curl http://<localstack>:4566/_localstack/health`. AWS CLI: `aws --endpoint-url=http://<localstack>:4566 s3 ls`. |
@@ -163,13 +165,14 @@ Run checks from a machine that can **SSH** to the VMs (your workstation) and, wh
 | **`10-backups.yml`** | cron backups | Inspect scripts under backup root from **`group_vars/backups.yml`**; review **`cron`** on target hosts. |
 | **`11-security-hardening.yml`** | UFW / fail2ban / SSH | `sudo ufw status`; `sudo fail2ban-client status`; confirm you still have SSH before closing the session. |
 | **`12-openstack-integration.yml`** | OpenStack CLI | On **`ci-cd`**: `openstack --os-cloud lab-openstack catalog list` (cloud name from **`group_vars/openstack_integration.yml`**; set credentials in **`/root/.config/openstack/clouds.yaml`**). |
-| **`13-app-deployments.yml`** | Argo CD + demo app | `kubectl -n argocd get pods`; Argo CD UI is usually exposed via **LoadBalancer** or **port-forward**: `kubectl -n argocd port-forward svc/argocd-server 8080:443` then open **`https://localhost:8080`**. Demo: **`kubectl -n apps get pods`**. |
+| **`13-app-deployments.yml`** | Argo CD + demo app | Run **`07-ingress.yml`** first. UI: **`https://argocd.alienworkspace.dev`** (see **`group_vars/app_deployments.yml`**). Verify: `kubectl -n argocd get pods,ingress`. |
 | **`14-dns.yml`** | Internal DNS | From a client using that DNS server: `dig gitlab.lab.local @<dns host>` (records from **`group_vars/dns.yml`**). |
 | **`15-logging.yml`** | Loki / Promtail | `kubectl -n logging get pods`; query Loki via Grafana or HTTP API (chart-specific). |
-| **`16-registry-config.yml`** | GitLab registry | Push/pull images to **`registry.lab.local:5050`** (or values in **`group_vars/registry_config.yml`**) once DNS and GitLab agree. |
+| **`16-registry-config.yml`** | GitLab registry | **`https://gitlab-registory.alienworkspace.dev`** (values in **`group_vars/registry_config.yml`**). |
 | **`17-keycloak.yml`** | Keycloak | `kubectl -n keycloak get pods,svc`; UI: **`kubectl -n keycloak port-forward service/keycloak 8080:80`** (adjust service name from **`get svc`** if different). Ingress: **`keycloak_ingress_enabled`**, **`keycloak_ingress_hostname`**, and **`07-ingress.yml`**. Login: **`keycloak_admin_user`** / **`keycloak_admin_password`** (see **`group_vars/keycloak.yml`** / role defaults). |
 | **`18-loadbalancer.yml`** | DB front HAProxy | After **`05-databases.yml`** and **`terraform apply`** (module **`lb`**): `psql -h <lb_ip> -p 5000 …` (Terraform **`lb_ip`**); **`group_vars/loadbalancer.yml`** for **`lb_ufw_client_cidr`**. |
 | **`19-app-postgres-bootstrap.yml`** | App DB bootstrap | Creates DBs/users/extensions on Patroni (Keycloak, GitLab, Sonar, Grafana); default connect **lb_ip:5000**. Then **`03-ci-cd.yml`**, **`04-observability.yml`**, **`17-keycloak.yml`**. **`apps_postgres_via_lb`** in **`group_vars/all.yml`**. |
+| **`20-cloudflared.yml`** | Cloudflare Tunnel | On **Proxmox**: set **`cloudflared_tunnel_id`** in **`group_vars/proxmox.yml`**; credentials at **`~/.cloudflared/<id>.json`**. Public: GitLab, registry, Sonar, **`server.alienworkspace.dev`** (PVE :8006), Argo CD (in-cluster). |
 
 **Idempotent re-runs:** Most playbooks are safe to run again; Kubernetes and Helm roles upgrade or no-op. For Helm, if a release is stuck, see the **ingress** / **app_deployments** role notes (pending release cleanup, timeouts).
 
@@ -341,7 +344,7 @@ ANSIBLE_ROLES_PATH=./roles bash -lc 'for p in playbooks/*.yml; do ansible-playbo
   - `storage_nfs_server`
   - `storage_nfs_path`
 - `group_vars/openstack_integration.yml`
-  - OpenStack endpoint/region (currently `https://192.168.11.181/v3`)
+  - OpenStack endpoint/region (currently `https://192.168.1.181/v3`)
   - provide credentials via vars/vault
 - `group_vars/registry_config.yml`
   - registry URL and port
@@ -364,12 +367,12 @@ Use this for a **fresh lab** when **`apps_postgres_via_lb: true`** (default patt
 |-------|----------------------|-----|
 | **Base** | **`01-setup.yml`** → **`02-k8s.yml`** | Docker/base OS; Kubernetes cluster. |
 | **Database tier** | **`05-databases.yml`** → **`18-loadbalancer.yml`** → **`19-app-postgres-bootstrap.yml`** | Patroni on db1–db3; HAProxy on **db-lb**; create app DBs/users **before** GitLab/Sonar/Grafana/Keycloak JDBC. **`18`** requires Terraform **`module.lb`**. |
-| **Docker apps** | **`03-ci-cd.yml`** → **`04-observability.yml`** → **`06-localstack.yml`** | GitLab/Sonar and Grafana connect to PostgreSQL; **`06`** can be omitted or reordered if unused. |
+| **Docker apps** | **`03-ci-cd.yml`** → **`06-localstack.yml`** | GitLab/Sonar on CI-CD; skip **`04-observability.yml`** (obs is GitOps/in-cluster). |
 | **Kubernetes add-ons** | **`07-ingress.yml`** → **`08-storage.yml`** | Ingress controller; **StorageClass** (set **`group_vars/storage.yml`** first). |
 | **Registry & identity** | **`16-registry-config.yml`** → **`17-keycloak.yml`** | Registry needs GitLab from **`03`**; Keycloak needs **ingress + storage** if you use Ingress/PVCs. |
 | **Platform** | **`09-vault-k8s.yml`** → **`14-dns.yml`** → **`15-logging.yml`** | Vault ↔ K8s; DNS; Loki/Promtail. |
 | **Ops** | **`10-backups.yml`** → **`11-security-hardening.yml`** | Backups; **harden last** after SSH access is verified. |
-| **Apps & optional** | **`13-app-deployments.yml`** → **`12-openstack-integration.yml`** | Argo CD; OpenStack CLI (optional). |
+| **Apps & optional** | **`13-app-deployments.yml`** → **`12-openstack-integration.yml`** | Argo CD (needs **`07-ingress.yml`** first for Ingress UI); OpenStack CLI (optional). |
 
 **If `apps_postgres_via_lb` is false:** bundled DBs / embedded Sonar apply; you can run **`03`–`06`** earlier, but **`11`** still after **`05`** if you want Patroni UFW rules applied before hardening narrows the firewall (see Patroni notes above).
 

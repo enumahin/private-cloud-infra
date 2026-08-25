@@ -1,3 +1,5 @@
-# Frontend app
+# Demo frontend
 
-Place Deployment/Service/Ingress or Helm values for a demo frontend. ArgoCD Application can point at this path.
+Placeholder for a sample frontend app synced by Argo CD.
+
+Parent: [../../README.md](../../README.md)

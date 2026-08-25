@@ -1,0 +1,7 @@
+tunnel: {{ cloudflared_tunnel_id }}
+credentials-file: /etc/cloudflared/creds/credentials.json
+
+ingress:
+  - hostname: {{ cloudflared_argocd_hostname }}
+    service: http://argocd-server.{{ argocd_namespace | default('argocd') }}.svc.cluster.local:80
+  - service: http_status:404

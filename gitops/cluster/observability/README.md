@@ -1,9 +1,5 @@
-# Observability (Prometheus, Grafana, Loki, Tempo)
+# Cluster observability
 
-Deploy via Helm and ArgoCD:
+Placeholder for Prometheus, Grafana, Loki, Tempo (Helm values or Argo CD Applications). In-cluster logging is also partially covered by **`ansible/playbooks/15-logging.yml`**.
 
-- Prometheus: `helm repo add prometheus-community https://prometheus-community.github.io/helm-charts`
-- Grafana: `helm repo add grafana https://grafana.github.io/helm-charts`
-- Loki: `helm repo add grafana https://grafana.github.io/helm-charts`
-
-Create ArgoCD Applications with helm source, or add kustomization and rendered manifests here.
+Parent: [../../README.md](../../README.md)

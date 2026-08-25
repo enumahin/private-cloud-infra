@@ -1,0 +1,27 @@
+# Helm values fragment for Argo CD ingress.
+# configs.params uses flat keys (server.insecure) — do not nest under server: in --set flags.
+server:
+  insecure: {{ 'false' if (argocd_ingress_tls | default(false) | bool) else 'true' }}
+  ingress:
+    enabled: true
+    ingressClassName: {{ argocd_ingress_class_name | default('nginx') }}
+    hostname: {{ argocd_ingress_hostname | trim }}
+    tls: {{ 'true' if (argocd_ingress_tls | default(false) | bool) else 'false' }}
+{% if argocd_ingress_extra_hosts | default([]) | length > 0 %}
+    extraHosts:
+{% for h in argocd_ingress_extra_hosts %}
+      - name: {{ h | trim }}
+        path: /
+{% endfor %}
+{% endif %}
+{% if not (argocd_ingress_tls | default(false) | bool) %}
+    annotations:
+      nginx.ingress.kubernetes.io/ssl-redirect: "false"
+      nginx.ingress.kubernetes.io/force-ssl-redirect: "false"
+      nginx.ingress.kubernetes.io/backend-protocol: HTTP
+{% endif %}
+configs:
+  cm:
+    url: {{ argocd_external_url | default('https://' + (argocd_ingress_hostname | trim), true) | to_json }}
+  params:
+    server.insecure: "{{ 'false' if (argocd_ingress_tls | default(false) | bool) else 'true' }}"

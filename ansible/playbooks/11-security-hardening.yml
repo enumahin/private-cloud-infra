@@ -1,5 +1,6 @@
 ---
-- hosts: all
+# Guests only — do not apply guest hardening to the Proxmox hypervisor.
+- hosts: all:!proxmox
   become: true
   roles:
     - security_hardening

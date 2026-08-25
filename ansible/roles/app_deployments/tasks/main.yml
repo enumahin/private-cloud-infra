@@ -36,6 +36,16 @@
     executable: /bin/bash
   check_mode: false
 
+- name: Create uhp namespace
+  ansible.builtin.shell: |
+    set -euo pipefail
+    "{{ app_kubectl_cmd }}" --kubeconfig "{{ app_kubeconfig }}" create namespace "{{ uhp_namespace }}" --dry-run=client -o yaml \
+      | "{{ app_kubectl_cmd }}" --kubeconfig "{{ app_kubeconfig }}" apply -f -
+  args:
+    executable: /bin/bash
+  when: create_uhp_namespace | default(true) | bool
+  check_mode: false
+
 - name: Add Argo CD Helm repository
   ansible.builtin.command:
     argv:
@@ -93,12 +103,80 @@
   register: argocd_helm_uninstall_pending
   changed_when: true
 
+- name: Fail when Argo CD ingress enabled without hostname
+  ansible.builtin.fail:
+    msg: >-
+      Set argocd_ingress_hostname when argocd_ingress_enabled is true (e.g. argocd.lab.local).
+      Install ingress-nginx first: playbooks/07-ingress.yml.
+  when:
+    - deploy_argocd | bool
+    - argocd_ingress_enabled | default(false) | bool
+    - (argocd_ingress_hostname | default('') | trim | length) == 0
+
+- name: Check ingress-nginx is present when Argo CD ingress is enabled
+  ansible.builtin.command:
+    argv:
+      - "{{ app_kubectl_cmd }}"
+      - --kubeconfig
+      - "{{ app_kubeconfig }}"
+      - get
+      - ns
+      - ingress-nginx
+  register: argocd_ingress_ns_check
+  failed_when: false
+  changed_when: false
+  when:
+    - deploy_argocd | bool
+    - argocd_ingress_enabled | default(false) | bool
+
+- name: Fail when ingress-nginx namespace is missing
+  ansible.builtin.fail:
+    msg: >-
+      Argo CD ingress is enabled but namespace ingress-nginx was not found.
+      Run playbooks/07-ingress.yml on k8s_master before playbooks/13-app-deployments.yml.
+  when:
+    - deploy_argocd | bool
+    - argocd_ingress_enabled | default(false) | bool
+    - argocd_ingress_ns_check.rc | default(1) != 0
+
+- name: Render Argo CD ingress Helm values (flat configs.params.server.insecure key)
+  ansible.builtin.template:
+    src: argocd-ingress-values.yaml.j2
+    dest: /tmp/argocd-ingress-values.yaml
+    mode: "0600"
+  when:
+    - deploy_argocd | bool
+    - argocd_ingress_enabled | default(false) | bool
+
+- name: Build Argo CD Helm argv (repo-server probes + optional ingress values file + extra args)
+  ansible.builtin.set_fact:
+    argocd_helm_argv_effective: >-
+      {{ (argocd_helm_repo_server_probe_argv | default([]))
+         + (argocd_ingress_helm_argv | default([]))
+         + (argocd_helm_extra_args | default([])) }}
+  vars:
+    argocd_ingress_helm_argv: "{{ _ingress_argv if (argocd_ingress_enabled | default(false) | bool) else [] }}"
+    _ingress_argv:
+      - -f
+      - /tmp/argocd-ingress-values.yaml
+  when: deploy_argocd | bool
+
 # Synchronous until hooks/resources complete or --timeout (argocd_helm_timeout).
 - name: "Deploy Argo CD (Helm; pre-install/pre-upgrade hooks can take many minutes; max wait {{ argocd_helm_timeout }})"
   ansible.builtin.command:
-    argv: "{{ ['helm', 'upgrade', '--install', argocd_release_name, 'argo/argo-cd', '--namespace', argocd_namespace, '--create-namespace', '--kubeconfig', app_kubeconfig, '--timeout', argocd_helm_timeout] + (argocd_helm_repo_server_probe_argv | default([])) + (argocd_helm_extra_args | default([])) }}"
+    argv: "{{ ['helm', 'upgrade', '--install', argocd_release_name, 'argo/argo-cd', '--namespace', argocd_namespace, '--create-namespace', '--kubeconfig', app_kubeconfig, '--timeout', argocd_helm_timeout] + (argocd_helm_argv_effective | default([])) }}"
   when: deploy_argocd | bool
   check_mode: false
+
+- name: Show Argo CD ingress URL after deploy
+  ansible.builtin.debug:
+    msg: >-
+      Argo CD UI: {{ argocd_external_url | default('https://' + (argocd_ingress_hostname | trim), true) }}
+      (Cloudflare: https://{{ cloudflared_argocd_hostname | default(argocd_ingress_hostname) }}; LAN ingress NodePort :30638 when tls is false).
+      Initial admin password: kubectl -n {{ argocd_namespace }} get secret argocd-initial-admin-secret -o jsonpath='{.data.password}' | base64 -d
+  when:
+    - deploy_argocd | bool
+    - argocd_ingress_enabled | default(false) | bool
 
 - name: Deploy sample demo app
   ansible.builtin.copy:

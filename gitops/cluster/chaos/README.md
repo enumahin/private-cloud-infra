@@ -1,5 +1,5 @@
-# Chaos Mesh
+# Chaos engineering
 
-Deploy: `helm repo add chaos-mesh https://charts.chaos-mesh.org && helm install chaos-mesh chaos-mesh/chaos-mesh -n chaos-mesh --create-namespace`
+Placeholder for Chaos Mesh / Litmus experiments synced by Argo CD.
 
-Experiments (PodChaos, NetworkChaos, etc.) can be stored here and applied by ArgoCD.
+Parent: [../../README.md](../../README.md)

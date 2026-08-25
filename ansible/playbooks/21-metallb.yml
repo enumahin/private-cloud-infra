@@ -1,0 +1,9 @@
+---
+# MetalLB L2 LoadBalancer IPs for Services. Run after 02-k8s.yml (cluster up).
+# common/k8s use tag "always" so --tags metallb still bootstraps the cluster first.
+- hosts: k8s_master
+  become: true
+  roles:
+    - { role: common, tags: ['always'] }
+    - { role: k8s, tags: ['always'] }
+    - { role: metallb, tags: ['metallb'] }

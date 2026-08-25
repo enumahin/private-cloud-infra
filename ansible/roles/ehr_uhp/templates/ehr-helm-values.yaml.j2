@@ -1,0 +1,17 @@
+# Vault + dedicated ServiceAccount — injected by Ansible (playbooks/22-ehr-vault.yml).
+# Chart must wire serviceAccountName and env into deployment.yaml (see chart templates).
+serviceAccount:
+  create: true
+  name: {{ ehr_service_account_name }}
+
+serviceAccountName: {{ ehr_service_account_name }}
+
+env:
+  - name: VAULT_ADDR
+    value: "{{ ehr_vault_addr }}"
+  - name: VAULT_AUTH_PATH
+    value: "auth/{{ ehr_vault_auth_path }}"
+  - name: VAULT_ROLE
+    value: "{{ ehr_vault_role }}"
+  - name: VAULT_TRANSIT_KEY
+    value: "{{ ehr_vault_transit_key }}"

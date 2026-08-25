@@ -1,122 +1,101 @@
-+--------------------------------------------------------------+
-|                          Your Mac / Workstation             |
-|--------------------------------------------------------------|
-| 1. Terraform (HCL)                                           |
-|    - Provisions: VMs (K8s, CI/CD, Observability)            |
-|    - Provisions: LXCs (DB1, DB2, DB3)                       |
-|                                                              |
-| 2. Ansible (YAML) + Python Custom Modules                   |
-|    - OS setup, Docker, K8s installation                     |
-|    - DB setup & replication (Python modules automate config)|
-|    - CI/CD / Monitoring stack setup                          |
-|                                                              |
-| 3. Python Scripts                                            |
-|    - Dynamic inventory generation                             |
-|    - DB replication checks & automation                      |
-|    - API calls to Proxmox / K8s                              |
-|                                                              |
-| 4. Go CLI Tools                                              |
-|    - Manage LXCs (start/stop/recreate)                       |
-|    - Monitor DB replication status                           |
-|    - Failover testing automation                              |
-|                                                              |
-| 5. TypeScript (Pulumi / CDK8s / React)                      |
-|    - Pulumi: Optional alternative to Terraform for infra     |
-|    - CDK8s: Programmatic K8s app deployment                 |
-|    - React Dashboard: Monitor VMs, LXCs, DBs, metrics       |
-+--------------------------------------------------------------+
+# Proxmox Private Cloud Lab
 
-+------------------------+         +------------------------+
-| Proxmox Host (multi-AZ) | <-----> | AZ1 vmbr10 / AZ2 vmbr11 / AZ3 vmbr12
-|------------------------|         |------------------------|
-| VMs:                   |         | K8s Master+Worker1+CI (az1), Worker2+Obs (az2)
-| - CI/CD VM (az1)       |         +------------------------+
-| - Observability (az2)  |
-| LXCs: db1(az1), db2(az2), db3(az3)
-+------------------------+
+Multi-language home lab on **Proxmox**: Terraform provisions VMs/LXCs, Ansible configures the stack, **GitOps** (`gitops/`) targets **Argo CD** on Kubernetes.
 
-See ARCHITECTURE.md for full multi-AZ, GitOps, Istio, observability, security, chaos.
+## High-level architecture
 
-Explanation of the layers:
+```mermaid
+flowchart TB
+  subgraph ws["Workstation"]
+    TF["Terraform"]
+    ANS["Ansible"]
+    PY["Python inventory / scripts"]
+  end
 
-Terraform → creates all VMs and LXCs (infrastructure).
+  subgraph proxmox["Proxmox host (server)"]
+    subgraph vm["QEMU VMs"]
+      K8S["k8s-master + workers"]
+      CICD["ci-cd — GitLab, SonarQube, Docker"]
+      OBS["observability VM"]
+    end
+    subgraph lxc["LXC containers"]
+      DB["db1–db3 — Patroni + PostgreSQL"]
+      LB["db-lb — HAProxy VIP lb_ip"]
+    end
+  end
 
-Ansible + Python modules → configures OS, installs tools, sets up DB replication.
+  subgraph cluster["Kubernetes cluster"]
+    ING["ingress-nginx"]
+    ARGO["Argo CD"]
+    PLAT["Vault, Loki, Keycloak, …"]
+  end
 
-Python scripts → provide automation & dynamic inventory generation.
+  subgraph git["Git repo"]
+    GITOPS["gitops/ cluster + apps"]
+  end
 
-Go CLI → interactively manage DB LXCs and test replication/failover.
+  TF --> proxmox
+  ANS --> vm
+  ANS --> lxc
+  ANS --> cluster
+  LB --> DB
+  CICD -.->|"optional JDBC"| LB
+  GITOPS --> ARGO
+  ARGO --> PLAT
+  ING --> ARGO
+```
 
-TypeScript → optional Pulumi/CDK8s for infra/app programming; React dashboard to monitor lab.
+**Data flow (typical):**
 
-Project Layout
+1. **Terraform** → VMs (K8s, CI/CD, observability) + LXCs (Patroni nodes, **db-lb**).
+2. **Ansible** → OS, Kubernetes, Patroni HA, load balancer, GitLab/Sonar, ingress, Argo CD.
+3. **GitLab CI** (on `ci-cd`) → build/test; image tags updated in Git.
+4. **Argo CD** (in cluster) → syncs **`gitops/`** (Istio, observability, demo apps).
 
-~/home-lab/
-├─ terraform/                   # Provision infrastructure
-│   ├─ main.tf
-│   ├─ variables.tf
-│   └─ outputs.tf
-│
-├─ ansible/                     # Configure infrastructure
-│   ├─ inventory.ini
-│   ├─ group_vars/
-│   ├─ playbooks/
-│   │   ├─ 01-setup.yml
-│   │   ├─ 02-k8s.yml
-│   │   ├─ 03-ci-cd.yml
-│   │   ├─ 04-observability.yml
-│   │   └─ 05-databases.yml
-│   └─ roles/                   # common, k8s, cicd, observability, patroni_ha
-│
-├─ python/                       # Python automation scripts & custom Ansible modules
-│   ├─ dynamic_inventory.py
-│   ├─ check_db_replication.py
-│   └─ ansible_modules/
-│       └─ postgres_replication.py
-│
-├─ go/                           # Go CLI for DB/LXC management
-│   └─ cmd/
-│       └─ main.go
-│
-├─ gitops/                        # ArgoCD source (cluster + apps)
-│   ├─ cluster/                  # argocd, istio, observability, security, chaos
-│   └─ apps/                     # demo-api, frontend
-└─ typescript/                   # Pulumi/CDK8s scripts & optional dashboard
-    ├─ pulumi_infra/
-    │   └─ index.ts              # Define VMs/LXCs via Pulumi
-    ├─ cdk8s_apps/
-    │   └─ main.ts               # Deploy apps to K8s cluster
-    └─ dashboard/
-        └─ package.json          # React + TypeScript dashboard
+## Documentation map
 
+| Document | Use when |
+|----------|----------|
+| **[DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md)** | Pre-flight checks, step-by-step deploy, troubleshooting. |
+| **[ansible/README.md](ansible/README.md)** | **Playbook order**, group vars, Patroni/GitLab/Argo CD notes. |
+| **[INSTALLATION_AND_CONFIGURATION_GUIDE.md](INSTALLATION_AND_CONFIGURATION_GUIDE.md)** | Deep reference: every playbook and role. |
+| **[ARCHITECTURE.md](ARCHITECTURE.md)** | Multi-AZ design, technology map, GitOps layout. |
+| **[terraform/README.md](terraform/README.md)** | Module layout, outputs, Ansible integration. |
+| **[terraform/RUN_ON_PROXMOX_HOST.md](terraform/RUN_ON_PROXMOX_HOST.md)** | Run Terraform on the Proxmox host if the API is unreachable from your Mac. |
+| **[gitops/README.md](gitops/README.md)** | Argo CD source tree after **`13-app-deployments.yml`**. |
 
-**→ Step-by-step execution:** [GETTING_STARTED.md](GETTING_STARTED.md)
+## Project layout
 
-**→ Full install/config reference for the team (every playbook, role, and variable area):** [INSTALLATION_AND_CONFIGURATION_GUIDE.md](INSTALLATION_AND_CONFIGURATION_GUIDE.md)
+```text
+proxmox-private-cloud/
+├── terraform/              # Proxmox VMs/LXCs (modules: vpc, database, lb, instance)
+├── ansible/                # Playbooks 01–19, roles, group_vars, inventory
+├── gitops/                 # Argo CD: cluster/ (platform) + apps/
+├── python/                 # dynamic_inventry.py, check_db_replication.py, …
+├── go/cmd/                 # Optional lab CLI (LXC / DB helpers)
+└── typescript/             # Optional Pulumi, CDK8s, React dashboard scaffold
+```
 
-How the workflow works
+## Quick start (summary)
 
-Terraform → terraform apply → creates VMs and LXCs
+Full walkthrough: **[DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md)**.
 
-Python scripts → generate Ansible inventory dynamically from Terraform outputs or Proxmox API
+1. `cd terraform && terraform init && terraform apply`
+2. Align inventory: `ansible/inventory.ini` or `ansible/inventory/terraform_inventory.py`
+3. Run Ansible in **[safe order](ansible/README.md#safest-run-order)** (not numeric sort of all playbooks).
 
-Ansible → ansible-playbook ... → configures all machines (OS, K8s, DB, CI/CD, monitoring)
+**Argo CD UI (after `07-ingress.yml` + `13-app-deployments.yml`):**  
+`https://argocd.alienworkspace.dev` — Cloudflare Tunnel (`group_vars/app_deployments.yml`, `playbooks/20-cloudflared.yml`).
 
-Go CLI → lab db start|stop|status [db1|az1|all]; lab replication check; lab az list
+**CI/CD defaults:** GitLab bundled PostgreSQL and Sonar embedded DB on the `ci-cd` VM (`group_vars/ci_cd.yml`); Patroni via **`lb_ip`** remains available when **`apps_postgres_via_lb: true`**.
 
-TypeScript Pulumi/CDK8s → optionally provision infrastructure programmatically or deploy K8s apps
+## Languages & tools
 
-React dashboard → visualize infrastructure status, DB replication, K8s pods, Prometheus metrics
-
-
-✅ Result: This gives you a multi-language, fully automated home lab, where you can practice:
-
-Terraform / HCL
-
-Ansible / YAML
-
-Python scripting & Ansible modules
-
-Go CLI development
-
-TypeScript Pulumi/CDK8s + React
+| Layer | Tech |
+|-------|------|
+| Infrastructure | Terraform (HCL), Proxmox provider |
+| Configuration | Ansible, Python (inventory/scripts) |
+| CI / quality | GitLab CE, SonarQube (Docker on `ci-cd`) |
+| Orchestration | Kubernetes (kubeadm), Helm |
+| GitOps | Argo CD, `gitops/` manifests |
+| Optional | Go CLI, TypeScript (Pulumi/CDK8s/dashboard) |

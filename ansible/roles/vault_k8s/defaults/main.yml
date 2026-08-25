@@ -1,7 +1,17 @@
 ---
-# Base URL for the Vault HTTP API. Must be reachable (routing + firewall) from every host that runs this role (e.g. k8s-master).
+# Base URL for the Vault HTTP API. Must be reachable from the host that runs this role (k8s-master).
+# Do not use http://vault.vault.svc.cluster.local:8200 from the node OS — CoreDNS is only inside pods.
+# Prefer ClusterIP/NodePort/Ingress, or leave this as localhost and enable vault_use_kubectl_port_forward.
 vault_address: "http://127.0.0.1:8200"
 vault_connect_timeout: 15
+
+# When true (or when vault_address contains .svc.cluster.local), open a local port-forward to the Vault Service.
+vault_use_kubectl_port_forward: true
+vault_port_forward_namespace: vault
+vault_port_forward_service: vault
+vault_port_forward_local_port: 8200
+vault_port_forward_remote_port: 8200
+vault_port_forward_ready_seconds: 30
 # HashiCorp apt suite (jammy, noble, bookworm, …). Leave empty to use Ansible facts or /etc/os-release.
 vault_hashicorp_apt_suite: ""
 # Signing key for apt.releases.hashicorp.com (override only if you mirror the key).

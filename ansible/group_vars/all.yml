@@ -15,9 +15,10 @@ common_devops_supplementary_groups:
 # Region label for K8s (topology.kubernetes.io/region)
 k8s_region: lab
 
-# App DBs (Keycloak, GitLab, SonarQube, Grafana on observability) → Patroni primary via Terraform lb_ip + playbooks 18 + 19.
+# App DBs (Keycloak, GitLab, SonarQube; Grafana via in-cluster GitOps) → Patroni primary via Terraform lb_ip + playbooks 18 + 19.
 # Terraform inventory sets lb_ip in all vars. With static inventory.ini, set lb_ip to the db-lb / HAProxy VIP (same as 19-app-postgres-bootstrap).
 apps_postgres_via_lb: true
+lb_ip: "192.168.1.84"  # db-lb; required for static inventory.ini (terraform_inventory.py sets this automatically)
 postgres_apps_lb_port: 5000
 # 19-app-postgres-bootstrap: create DBs via db-lb VIP (see postgres_apps_bootstrap role default postgres_apps_bootstrap_use_lb_vip).
 # Override with ansible-vault for real deployments.
@@ -25,6 +26,6 @@ gitlab_postgres_password: "change-me-gitlab-db"
 sonarqube_postgres_password: "change-me-sonar-db"
 grafana_postgres_password: "change-me-grafana-db"
 
-# Lab: shared root token for observability Vault (-dev) and vault_k8s (VAULT_TOKEN). Override per environment; use
+# Lab: shared root token for Vault (-dev / in-cluster) and vault_k8s (VAULT_TOKEN). Override per environment; use
 # ansible-vault for real deployments — do not commit production tokens.
 vault_lab_root_token: "change-me-vault-lab-token"

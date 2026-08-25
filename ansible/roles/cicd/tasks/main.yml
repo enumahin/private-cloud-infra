@@ -51,6 +51,12 @@
       http://127.0.0.1
       {%- endif %}
 
+- name: Resolve GitLab TLS-terminated-at-proxy (Cloudflare / reverse proxy)
+  ansible.builtin.set_fact:
+    cicd_gitlab_tls_proxy_effective: >-
+      {{ (gitlab_tls_terminated_at_proxy | default(false) | bool)
+         or (gitlab_external_url_effective is match('^https://')) }}
+
 - name: Fail when external GitLab DB enabled without lb_ip
   ansible.builtin.fail:
     msg: >-
@@ -79,7 +85,7 @@
     _cicd_gitlab_db_first: "{{ _cicd_gitlab_db_sorted[0] if ((_cicd_gitlab_db_sorted | length) > 0) else '' }}"
   when: gitlab_use_external_postgresql | default(false) | bool
 
-- name: Build GITLAB_OMNIBUS_CONFIG (external_url + optional Patroni DB)
+- name: Build GITLAB_OMNIBUS_CONFIG (external_url + optional Patroni DB + memory profile)
   ansible.builtin.set_fact:
     cicd_gitlab_omnibus_config_body: >-
       external_url '{{ gitlab_external_url_effective }}';
@@ -92,7 +98,27 @@
       gitlab_rails['db_username'] = '{{ gitlab_external_db_user }}';
       gitlab_rails['db_password'] = '{{ gitlab_external_db_password }}';
       gitlab_rails['db_database'] = '{{ gitlab_external_db_name }}';
-      gitlab_rails['db_load_balancing'] = { 'hosts' => [] }{% endif %}
+      gitlab_rails['db_load_balancing'] = { 'hosts' => [] }{% endif %}{% if cicd_gitlab_tls_proxy_effective | bool %};
+      nginx['listen_port'] = {{ gitlab_http_port | int }};
+      nginx['listen_https'] = false;
+      nginx['redirect_http_to_https'] = false;
+      letsencrypt['enable'] = false{% endif %}{% if gitlab_memory_constrained | default(false) | bool %};
+      puma['worker_processes'] = {{ gitlab_puma_worker_processes | default(0) | int }};
+      sidekiq['concurrency'] = {{ gitlab_sidekiq_concurrency | default(10) | int }};
+      prometheus_monitoring['enable'] = {{ 'true' if (gitlab_prometheus_monitoring_enable | default(false) | bool) else 'false' }};
+      gitlab_pages['enable'] = {{ 'true' if (gitlab_pages_enable | default(false) | bool) else 'false' }}{% if gitlab_memory_constrained_disable_exporters | default(true) | bool %};
+      alertmanager['enable'] = false;
+      gitlab_exporter['enable'] = false;
+      gitlab_kas['enable'] = false;
+      node_exporter['enable'] = false;
+      postgres_exporter['enable'] = false;
+      prometheus['enable'] = false;
+      puma['exporter_enabled'] = false;
+      redis_exporter['enable'] = false;
+      sidekiq['metrics_enabled'] = false{% endif %}{% if gitlab_memory_constrained_malloc | default(true) | bool %};
+      gitlab_rails['env'] = { 'MALLOC_CONF' => 'dirty_decay_ms:1000,muzzy_decay_ms:1000' };
+      gitaly['env'] = { 'MALLOC_CONF' => 'dirty_decay_ms:1000,muzzy_decay_ms:1000', 'GITALY_COMMAND_SPAWN_MAX_PARALLEL' => '2' }{% endif %}{% endif %}{% if gitlab_registry_http_relativeurls | default(true) | bool %};
+      registry['env'] = { 'REGISTRY_HTTP_RELATIVEURLS' => 'true' }{% endif %}
   no_log: true
 
 - name: Fail when external Sonar DB enabled without lb_ip
@@ -114,16 +140,22 @@
       SONAR_JDBC_PASSWORD: "{{ sonarqube_external_db_password }}"
   no_log: true
 
-- name: Build SonarQube runtime env (JDBC + JVM caps)
+- name: Build SonarQube runtime env (JDBC + JVM caps + public URL)
   ansible.builtin.set_fact:
     cicd_sonar_search_javaopts_effective: "{{ _sonar_search }}"
-    cicd_sonar_runtime_env: "{{ cicd_sonar_jdbc_env | combine(_sonar_jvm) }}"
+    cicd_sonar_runtime_env: "{{ cicd_sonar_jdbc_env | combine(_sonar_jvm) | combine(_sonar_public_url) }}"
   vars:
     _sonar_search: "{{ sonarqube_search_java_opts }}{{ (' ' + (cicd_sonar_es_search_javaopts_extra | default('') | trim)) if (cicd_sonar_es_search_javaopts_extra | default('') | trim | length) > 0 else '' }}"
     _sonar_jvm:
       SONAR_WEB_JAVAOPTS: "{{ sonarqube_web_java_opts }}"
       SONAR_CE_JAVAOPTS: "{{ sonarqube_ce_java_opts }}"
       SONAR_SEARCH_JAVAOPTS: "{{ _sonar_search }}"
+    _sonar_public_url: >-
+      {{
+        {'SONAR_CORE_SERVERBASEURL': sonarqube_server_base_url | trim}
+        if (sonarqube_server_base_url | default('') | trim | length) > 0
+        else {}
+      }}
 
 # Omnibus GITLAB_OMNIBUS_CONFIG is fixed at docker create time. If the container was created with Patroni db_host,
 # the docker CLI "already running → exit 0" path never recreates it — bundled mode would still connect to the LB/VIP.
@@ -358,6 +390,107 @@
     - cicd_wait_for_gitlab_config | default(true) | bool
     - cicd_gitlab_rb_for_patch.stat.exists | default(false)
 
+- name: Ensure TLS-terminated-at-proxy nginx settings in mounted gitlab.rb
+  ansible.builtin.blockinfile:
+    path: "{{ gitlab_data_dir }}/config/gitlab.rb"
+    marker: "# {mark} ANSIBLE MANAGED TLS PROXY"
+    block: |
+      nginx['listen_port'] = {{ gitlab_http_port | int }}
+      nginx['listen_https'] = false
+      nginx['redirect_http_to_https'] = false
+      letsencrypt['enable'] = false
+    mode: "0644"
+  register: cicd_gitlab_proxy_block
+  when:
+    - cicd_gitlab_tls_proxy_effective | bool
+    - cicd_wait_for_gitlab_config | default(true) | bool
+    - cicd_gitlab_rb_for_patch.stat.exists | default(false)
+
+- name: Remove TLS proxy block from gitlab.rb when not using external TLS termination
+  ansible.builtin.blockinfile:
+    path: "{{ gitlab_data_dir }}/config/gitlab.rb"
+    marker: "# {mark} ANSIBLE MANAGED TLS PROXY"
+    state: absent
+  register: cicd_gitlab_proxy_block_removed
+  when:
+    - not (cicd_gitlab_tls_proxy_effective | bool)
+    - cicd_wait_for_gitlab_config | default(true) | bool
+    - cicd_gitlab_rb_for_patch.stat.exists | default(false)
+
+- name: Ensure memory-constrained Omnibus settings in mounted gitlab.rb
+  ansible.builtin.blockinfile:
+    path: "{{ gitlab_data_dir }}/config/gitlab.rb"
+    marker: "# {mark} ANSIBLE MANAGED MEMORY CONSTRAINED"
+    block: |
+      # https://docs.gitlab.com/omnibus/settings/memory_constrained_envs/
+      puma['worker_processes'] = {{ gitlab_puma_worker_processes | default(0) | int }}
+      sidekiq['concurrency'] = {{ gitlab_sidekiq_concurrency | default(10) | int }}
+      prometheus_monitoring['enable'] = {{ 'true' if (gitlab_prometheus_monitoring_enable | default(false) | bool) else 'false' }}
+      gitlab_pages['enable'] = {{ 'true' if (gitlab_pages_enable | default(false) | bool) else 'false' }}
+      {% if gitlab_memory_constrained_disable_exporters | default(true) | bool %}
+      alertmanager['enable'] = false
+      gitlab_exporter['enable'] = false
+      gitlab_kas['enable'] = false
+      node_exporter['enable'] = false
+      postgres_exporter['enable'] = false
+      prometheus['enable'] = false
+      puma['exporter_enabled'] = false
+      redis_exporter['enable'] = false
+      sidekiq['metrics_enabled'] = false
+      {% endif %}
+      {% if gitlab_memory_constrained_malloc | default(true) | bool %}
+      gitlab_rails['env'] = {
+        'MALLOC_CONF' => 'dirty_decay_ms:1000,muzzy_decay_ms:1000'
+      }
+      gitaly['env'] = {
+        'MALLOC_CONF' => 'dirty_decay_ms:1000,muzzy_decay_ms:1000',
+        'GITALY_COMMAND_SPAWN_MAX_PARALLEL' => '2'
+      }
+      {% endif %}
+    mode: "0644"
+  register: cicd_gitlab_memory_block
+  when:
+    - gitlab_memory_constrained | default(false) | bool
+    - cicd_wait_for_gitlab_config | default(true) | bool
+    - cicd_gitlab_rb_for_patch.stat.exists | default(false)
+
+- name: Remove memory-constrained block from gitlab.rb when disabled
+  ansible.builtin.blockinfile:
+    path: "{{ gitlab_data_dir }}/config/gitlab.rb"
+    marker: "# {mark} ANSIBLE MANAGED MEMORY CONSTRAINED"
+    state: absent
+  register: cicd_gitlab_memory_block_removed
+  when:
+    - not (gitlab_memory_constrained | default(false) | bool)
+    - cicd_wait_for_gitlab_config | default(true) | bool
+    - cicd_gitlab_rb_for_patch.stat.exists | default(false)
+
+- name: Ensure registry relative URLs in mounted gitlab.rb
+  ansible.builtin.blockinfile:
+    path: "{{ gitlab_data_dir }}/config/gitlab.rb"
+    marker: "# {mark} ANSIBLE MANAGED REGISTRY RELATIVE URLS"
+    block: |
+      registry['env'] = {
+        'REGISTRY_HTTP_RELATIVEURLS' => 'true'
+      }
+    mode: "0644"
+  register: cicd_gitlab_registry_relativeurls_block
+  when:
+    - gitlab_registry_http_relativeurls | default(true) | bool
+    - cicd_wait_for_gitlab_config | default(true) | bool
+    - cicd_gitlab_rb_for_patch.stat.exists | default(false)
+
+- name: Remove registry relative URLs block from gitlab.rb when disabled
+  ansible.builtin.blockinfile:
+    path: "{{ gitlab_data_dir }}/config/gitlab.rb"
+    marker: "# {mark} ANSIBLE MANAGED REGISTRY RELATIVE URLS"
+    state: absent
+  register: cicd_gitlab_registry_relativeurls_removed
+  when:
+    - not (gitlab_registry_http_relativeurls | default(true) | bool)
+    - cicd_wait_for_gitlab_config | default(true) | bool
+    - cicd_gitlab_rb_for_patch.stat.exists | default(false)
+
 - name: Reconfigure GitLab Omnibus when gitlab.rb changed (or force)
   when: >
     (
@@ -399,6 +532,36 @@
       cicd_gitlab_rb_bundled_orphans is defined
       and not (cicd_gitlab_rb_bundled_orphans.skipped | default(false))
       and (cicd_gitlab_rb_bundled_orphans is changed)
+    )
+    or (
+      cicd_gitlab_proxy_block is defined
+      and not (cicd_gitlab_proxy_block.skipped | default(false))
+      and (cicd_gitlab_proxy_block is changed)
+    )
+    or (
+      cicd_gitlab_proxy_block_removed is defined
+      and not (cicd_gitlab_proxy_block_removed.skipped | default(false))
+      and (cicd_gitlab_proxy_block_removed is changed)
+    )
+    or (
+      cicd_gitlab_memory_block is defined
+      and not (cicd_gitlab_memory_block.skipped | default(false))
+      and (cicd_gitlab_memory_block is changed)
+    )
+    or (
+      cicd_gitlab_memory_block_removed is defined
+      and not (cicd_gitlab_memory_block_removed.skipped | default(false))
+      and (cicd_gitlab_memory_block_removed is changed)
+    )
+    or (
+      cicd_gitlab_registry_relativeurls_block is defined
+      and not (cicd_gitlab_registry_relativeurls_block.skipped | default(false))
+      and (cicd_gitlab_registry_relativeurls_block is changed)
+    )
+    or (
+      cicd_gitlab_registry_relativeurls_removed is defined
+      and not (cicd_gitlab_registry_relativeurls_removed.skipped | default(false))
+      and (cicd_gitlab_registry_relativeurls_removed is changed)
     )
     or (
       (cicd_gitlab_force_reconfigure | default(false) | bool)
@@ -560,6 +723,30 @@
   register: cicd_sonar_remove_stale
   changed_when: (cicd_sonar_remove_stale.stdout | default('') | trim | length) > 0
 
+# Container created before sonarqube_server_base_url was set keeps running without SONAR_CORE_SERVERBASEURL.
+- name: Remove SonarQube container if public base URL env is missing or wrong
+  when:
+    - run_sonarqube | default(true) | bool
+    - sonarqube_server_base_url | default('') | trim | length > 0
+  ansible.builtin.shell: |
+    set -euo pipefail
+    export DOCKER_HOST="{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
+    export DOCKER_CONFIG=/var/lib/ansible-docker-isolated
+    NAME="sonarqube"
+    WANT="{{ sonarqube_server_base_url | trim }}"
+    if ! docker ps -a --format '{{ "{{" }}.Names{{ "}}" }}' 2>/dev/null | grep -qx "$NAME"; then
+      exit 0
+    fi
+    ENV_JSON=$(docker inspect "$NAME" --format '{{ "{{" }}json .Config.Env{{ "}}" }}' 2>/dev/null || echo '[]')
+    if echo "$ENV_JSON" | grep -Fq "SONAR_CORE_SERVERBASEURL=$WANT"; then
+      exit 0
+    fi
+    docker rm -f "$NAME"
+  args:
+    executable: /bin/bash
+  register: cicd_sonar_remove_stale_baseurl
+  changed_when: (cicd_sonar_remove_stale_baseurl.stdout | default('') | trim | length) > 0
+
 - name: Run SonarQube container (docker CLI)
   when:
     - cicd_use_docker_cli | default(true) | bool
@@ -602,6 +789,9 @@
       -e "SONAR_WEB_JAVAOPTS={{ sonarqube_web_java_opts }}" \
       -e "SONAR_CE_JAVAOPTS={{ sonarqube_ce_java_opts }}" \
       -e "SONAR_SEARCH_JAVAOPTS={{ cicd_sonar_search_javaopts_effective }}" \
+    {% if sonarqube_server_base_url | default('') | trim | length > 0 %}
+      -e "SONAR_CORE_SERVERBASEURL={{ sonarqube_server_base_url | trim }}" \
+    {% endif %}
     {% if sonarqube_use_external_postgresql | default(false) | bool %}
       -e "SONAR_JDBC_URL=jdbc:postgresql://{{ lb_ip }}:{{ postgres_apps_lb_port | default(5000) | int }}/{{ sonarqube_external_db_name }}" \
       -e "SONAR_JDBC_USERNAME={{ sonarqube_external_db_user }}" \

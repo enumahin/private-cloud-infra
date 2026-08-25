@@ -4,3 +4,9 @@ common_install_docker: false
 
 security_repair_mixed_python310: true
 security_hardening_packages_audit: []
+
+# UFW (11-security-hardening.yml): default deny + OpenSSH only unless listed here.
+# Without 5000, clients see "server closed the connection" / timeout after hardening.
+security_open_ports:
+  - 22
+  - 5000

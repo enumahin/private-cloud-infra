@@ -4,8 +4,15 @@ ssh_password_authentication: "no"
 security_open_ports:
   - 22
 
+# Extra UDP allows (e.g. Flannel VXLAN 8472 on k8s nodes). Empty by default.
+security_open_udp_ports: []
+
+# Allow all traffic from these CIDRs (pod / service networks). Empty by default.
+security_ufw_allow_from_cidrs: []
+
 # Docker publishes ports via iptables DNAT; UFW’s default forward policy is often DROP, so remote hosts cannot reach
-# container ports (e.g. Proxmox → VM:80) while curl on the VM to 127.0.0.1:80 works. Set true on Docker hosts (ci-cd, observability).
+# container ports (e.g. Proxmox → VM:80) while curl on the VM to 127.0.0.1:80 works. Set true on Docker hosts (ci-cd, observability)
+# and on Kubernetes nodes (CNI / CoreDNS ClusterIP needs FORWARD ACCEPT).
 security_ufw_allow_forward_for_docker: false
 
 # Run dpkg --configure -a and apt-get -f install before hardening packages (same idea as role common).

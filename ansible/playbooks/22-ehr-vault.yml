@@ -1,0 +1,18 @@
+---
+# EHR app → Vault Kubernetes auth (dedicated SA zhenus-uhp-ehr, Transit uhp-pii).
+# K8s namespace: uhp (formerly ehr).
+# Run after: 02-k8s.yml, 09-vault-k8s.yml, 13-app-deployments.yml (Argo CD).
+# Vault side (role uhp-ehr, policy uhp-ehr, transit key uhp-pii) is operator-verified;
+# set ehr_configure_vault_role: true only if bound_service_account_names must change.
+#
+# Chart must include (in GitLab deployment repo k8s/helm/ehr):
+#   templates/serviceaccount.yaml  — name {{ include "ehr.fullname" . }} → zhenus-uhp-ehr
+#   templates/deployment.yaml      — spec.template.spec.serviceAccountName + VAULT_* env
+# This playbook applies the SA immediately and passes helm values via Argo CD Application
+# (no kubectl patch — survives until next Git sync reverts Application spec).
+- hosts: k8s_master
+  become: true
+  roles:
+    - { role: common, tags: ['always'] }
+    - { role: k8s, tags: ['always'] }
+    - { role: ehr_uhp, tags: ['ehr_uhp'] }

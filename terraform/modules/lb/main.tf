@@ -8,6 +8,13 @@ resource "proxmox_lxc" "lb" {
   swap         = 256
   password     = var.lxc_password
   unprivileged = false
+  # Ubuntu 24.04: without nesting, eth0 stays DOWN and never gets the static IP.
+  start        = true
+  onboot       = true
+
+  features {
+    nesting = true
+  }
 
   rootfs {
     storage = "local-lvm"

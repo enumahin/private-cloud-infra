@@ -1,0 +1,41 @@
+# Argo CD Application: zhenus-uhp — automated sync, prune=false, selfHeal=false (matches live cluster).
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: {{ ehr_argocd_app_name }}
+  namespace: {{ ehr_argocd_namespace }}
+  labels:
+    app.kubernetes.io/name: ehr
+    app.kubernetes.io/instance: {{ ehr_release_name }}
+    app.kubernetes.io/managed-by: ansible
+spec:
+  project: {{ ehr_argocd_project }}
+  source:
+    repoURL: {{ ehr_chart_repo_url }}
+    targetRevision: {{ ehr_chart_revision }}
+    path: {{ ehr_chart_path }}
+    helm:
+      releaseName: {{ ehr_release_name }}
+      values: |
+        serviceAccount:
+          create: true
+          name: {{ ehr_service_account_name }}
+        serviceAccountName: {{ ehr_service_account_name }}
+        env:
+          - name: VAULT_ADDR
+            value: "{{ ehr_vault_addr }}"
+          - name: VAULT_AUTH_PATH
+            value: "auth/{{ ehr_vault_auth_path }}"
+          - name: VAULT_ROLE
+            value: "{{ ehr_vault_role }}"
+          - name: VAULT_TRANSIT_KEY
+            value: "{{ ehr_vault_transit_key }}"
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: {{ uhp_namespace }}
+{% if ehr_argocd_sync_automated | bool %}
+  syncPolicy:
+    automated:
+      prune: {{ ehr_argocd_prune | bool | lower }}
+      selfHeal: {{ ehr_argocd_self_heal | bool | lower }}
+{% endif %}
