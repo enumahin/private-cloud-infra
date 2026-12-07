@@ -77,6 +77,9 @@ cloudflared_ingress:
       httpHostHeader: minio.lab.local
   - hostname: nexus.alienworkspace.dev
     service: http://192.168.1.88:8081
+  # Observability VM (roles/observability, 04-observability.yml).
+  - hostname: grafana.alienworkspace.dev
+    service: http://192.168.1.91:3000
 
 # /etc/hosts on the Proxmox host — origin names above. 192.168.1.240 = ingress-nginx (MetalLB).
 cloudflared_hosts_entries:

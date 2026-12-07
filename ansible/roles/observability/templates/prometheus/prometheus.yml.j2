@@ -1,0 +1,30 @@
+# {{ ansible_managed }}
+# Most series arrive via remote-write from the in-cluster Alloy collectors (k8s-monitoring)
+# and from Tempo's metrics-generator; this file only scrapes the VM-local stack and LAN targets.
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+  external_labels:
+    observability_host: {{ inventory_hostname }}
+
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+  - job_name: loki
+    static_configs:
+      - targets: ["loki:3100"]
+  - job_name: tempo
+    static_configs:
+      - targets: ["tempo:3200"]
+  - job_name: grafana
+    static_configs:
+      - targets: ["grafana:3000"]
+  - job_name: node-observability-vm
+    static_configs:
+      - targets: ["node-exporter:9100"]
+        labels:
+          instance: {{ inventory_hostname }}
+{% if observability_extra_scrape_configs | length > 0 %}
+{{ observability_extra_scrape_configs | to_nice_yaml(indent=2) | indent(2, first=true) }}
+{% endif %}

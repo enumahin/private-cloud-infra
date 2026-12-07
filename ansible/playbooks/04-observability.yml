@@ -1,6 +1,14 @@
 ---
+# Observability: Grafana + Prometheus + Loki + Tempo on the observability VM (Docker Compose),
+# then in-cluster Alloy collectors (grafana/k8s-monitoring) shipping metrics/logs/traces to it.
+# Public UI: grafana.alienworkspace.dev via the Proxmox Cloudflare tunnel (20-cloudflared.yml).
 - hosts: observability
   become: true
   roles:
     - common
     - observability
+
+- hosts: k8s_master
+  become: true
+  roles:
+    - k8s_monitoring

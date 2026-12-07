@@ -1,0 +1,21 @@
+---
+# In-cluster telemetry collection (Grafana k8s-monitoring chart → Alloy collectors) shipping to the
+# observability VM (roles/observability): metrics → Prometheus remote-write, logs → Loki, traces → Tempo.
+k8s_monitoring_kubeconfig: /etc/kubernetes/admin.conf
+k8s_monitoring_namespace: monitoring
+k8s_monitoring_release: k8s-monitoring
+k8s_monitoring_chart_version: "4.6.2"
+k8s_monitoring_cluster_name: uhp-lab
+
+# Prometheus Operator CRDs only (no operator): lets workloads ship PodMonitor/ServiceMonitor objects
+# (e.g. uhp-cloud) that Alloy then scrapes.
+k8s_monitoring_install_prometheus_operator_crds: true
+k8s_monitoring_prometheus_operator_crds_version: "33.0.2"
+
+# Observability VM endpoints (defaults to the first host in the `observability` group).
+k8s_monitoring_observability_host: "{{ hostvars[groups['observability'][0]]['ansible_host'] | default('192.168.1.91') }}"
+k8s_monitoring_prometheus_url: "http://{{ k8s_monitoring_observability_host }}:9090/api/v1/write"
+k8s_monitoring_loki_url: "http://{{ k8s_monitoring_observability_host }}:3100/loki/api/v1/push"
+k8s_monitoring_tempo_otlp_grpc: "http://{{ k8s_monitoring_observability_host }}:4317"
+
+k8s_monitoring_helm_timeout: 15m

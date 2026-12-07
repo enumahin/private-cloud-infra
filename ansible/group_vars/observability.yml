@@ -1,18 +1,25 @@
 ---
-# Observability VM (Prometheus, Grafana, etc.) - az2; Docker engine from all.yml for containerized stack.
+# Observability VM (k8s-less, az2, 192.168.1.91): Grafana + Prometheus + Loki + Tempo via Docker Compose
+# (roles/observability). Fed by the in-cluster Alloy collectors (roles/k8s_monitoring).
+# Docker engine comes from common (all.yml common_install_docker: true).
 
 security_ufw_allow_forward_for_docker: true
 
-prometheus_image: "prom/prometheus:latest"
-prometheus_port: 9090
-observability_prometheus_data_dir: "/srv/prometheus/data"
+# Patroni exposes Prometheus metrics on its REST API (:8008/metrics) on each DB node.
+observability_extra_scrape_configs:
+  - job_name: patroni
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["192.168.1.85:8008", "192.168.1.86:8008", "192.168.1.87:8008"]
+        labels:
+          cluster: patroni
 
-grafana_image: "grafana/grafana:latest"
-grafana_port: 3000
-observability_grafana_data_dir: "/srv/grafana/data"
-# Grafana SQL metadata → Patroni via lb_ip (same as apps_postgres_via_lb / 19-app-postgres-bootstrap).
-observability_grafana_use_external_postgresql: "{{ apps_postgres_via_lb | default(false) }}"
-
-vault_image: "hashicorp/vault:latest"
-# Match vault_k8s: use vault_lab_root_token when vault_dev_mode is true (see roles/observability/defaults).
-vault_dev_mode: true
+# grafana.com dashboards (gnet id → folder). Kubernetes views by dotdc match k8s-monitoring metric names.
+observability_grafana_dashboards:
+  - { gnet_id: 15757, folder: Kubernetes, name: k8s-views-global }
+  - { gnet_id: 15758, folder: Kubernetes, name: k8s-views-namespaces }
+  - { gnet_id: 15759, folder: Kubernetes, name: k8s-views-nodes }
+  - { gnet_id: 15760, folder: Kubernetes, name: k8s-views-pods }
+  - { gnet_id: 1860, folder: Infrastructure, name: node-exporter-full }
+  - { gnet_id: 19004, folder: Applications, name: spring-boot-3-statistics }
+  - { gnet_id: 4701, folder: Applications, name: jvm-micrometer }

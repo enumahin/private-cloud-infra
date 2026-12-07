@@ -1,0 +1,73 @@
+# {{ ansible_managed }}
+# grafana/k8s-monitoring {{ k8s_monitoring_chart_version }}
+cluster:
+  name: {{ k8s_monitoring_cluster_name }}
+
+destinations:
+  prometheus:
+    type: prometheus
+    url: {{ k8s_monitoring_prometheus_url }}
+  loki:
+    type: loki
+    url: {{ k8s_monitoring_loki_url }}
+  tempo:
+    type: otlp
+    url: {{ k8s_monitoring_tempo_otlp_grpc }}
+    protocol: grpc
+    tls:
+      insecure: true
+    metrics:
+      enabled: false
+    logs:
+      enabled: false
+    traces:
+      enabled: true
+
+collectors:
+  alloy-metrics:
+    presets: [clustered, statefulset]
+  alloy-logs:
+    presets: [filesystem-log-reader, daemonset]
+  # Apps send OTLP here: {{ k8s_monitoring_release }}-alloy-receiver.{{ k8s_monitoring_namespace }}.svc:4317 (gRPC) / :4318 (HTTP)
+  alloy-receiver:
+    presets: [deployment]
+  alloy-singleton:
+    presets: [singleton]
+
+telemetryServices:
+  kube-state-metrics:
+    deploy: true
+  node-exporter:
+    deploy: true
+
+clusterMetrics:
+  enabled: true
+  collector: alloy-metrics
+hostMetrics:
+  enabled: true
+  collector: alloy-metrics
+  linuxHosts:
+    enabled: true
+# Pods/Services annotated k8s.grafana.com/scrape=true (or prometheus.io/scrape) are scraped automatically.
+annotationAutodiscovery:
+  enabled: true
+  collector: alloy-metrics
+# PodMonitor / ServiceMonitor objects (CRDs from prometheus-operator-crds), e.g. uhp-cloud services.
+prometheusOperatorObjects:
+  enabled: true
+  collector: alloy-metrics
+clusterEvents:
+  enabled: true
+  collector: alloy-singleton
+podLogsViaLoki:
+  enabled: true
+  collector: alloy-logs
+applicationObservability:
+  enabled: true
+  collector: alloy-receiver
+  receivers:
+    otlp:
+      grpc:
+        enabled: true
+      http:
+        enabled: true

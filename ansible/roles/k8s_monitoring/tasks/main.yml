@@ -1,0 +1,91 @@
+---
+- name: Require Kubernetes admin kubeconfig
+  ansible.builtin.stat:
+    path: "{{ k8s_monitoring_kubeconfig }}"
+  register: k8s_monitoring_admin_conf
+
+- name: Fail if cluster kubeconfig is missing
+  ansible.builtin.fail:
+    msg: "{{ k8s_monitoring_kubeconfig }} not found; run on the control plane after 02-k8s.yml."
+  when: not k8s_monitoring_admin_conf.stat.exists
+
+- name: Ensure Helm is installed
+  ansible.builtin.shell: |
+    set -euo pipefail
+    command -v helm >/dev/null 2>&1 || curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+  args:
+    executable: /bin/bash
+  changed_when: false
+
+- name: Add Helm repositories
+  ansible.builtin.command:
+    argv: [helm, repo, add, --force-update, "{{ item.name }}", "{{ item.url }}"]
+  loop:
+    - { name: grafana, url: "https://grafana.github.io/helm-charts" }
+    - { name: prometheus-community, url: "https://prometheus-community.github.io/helm-charts" }
+  changed_when: false
+
+- name: Update Helm repositories
+  ansible.builtin.command:
+    argv: [helm, repo, update, grafana, prometheus-community]
+  changed_when: false
+
+- name: Install Prometheus Operator CRDs (PodMonitor/ServiceMonitor/PrometheusRule; no operator)
+  ansible.builtin.command:
+    argv:
+      - helm
+      - upgrade
+      - --install
+      - prometheus-operator-crds
+      - prometheus-community/prometheus-operator-crds
+      - --version
+      - "{{ k8s_monitoring_prometheus_operator_crds_version }}"
+      - --namespace
+      - "{{ k8s_monitoring_namespace }}"
+      - --create-namespace
+      - --kubeconfig
+      - "{{ k8s_monitoring_kubeconfig }}"
+  when: k8s_monitoring_install_prometheus_operator_crds | bool
+  register: k8s_monitoring_crds
+  changed_when: "'has been upgraded' in k8s_monitoring_crds.stdout or 'STATUS: deployed' in k8s_monitoring_crds.stdout"
+
+- name: Create values directory
+  ansible.builtin.file:
+    path: /etc/k8s-monitoring
+    state: directory
+    mode: "0750"
+
+- name: Render k8s-monitoring values
+  ansible.builtin.template:
+    src: values.yaml.j2
+    dest: /etc/k8s-monitoring/values.yaml
+    mode: "0640"
+
+- name: Deploy k8s-monitoring (Alloy collectors → observability VM)
+  ansible.builtin.command:
+    argv:
+      - helm
+      - upgrade
+      - --install
+      - "{{ k8s_monitoring_release }}"
+      - grafana/k8s-monitoring
+      - --version
+      - "{{ k8s_monitoring_chart_version }}"
+      - --namespace
+      - "{{ k8s_monitoring_namespace }}"
+      - --create-namespace
+      - --values
+      - /etc/k8s-monitoring/values.yaml
+      - --wait
+      - --timeout
+      - "{{ k8s_monitoring_helm_timeout }}"
+      - --kubeconfig
+      - "{{ k8s_monitoring_kubeconfig }}"
+  register: k8s_monitoring_deploy
+  changed_when: true
+
+- name: Show OTLP endpoint for applications
+  ansible.builtin.debug:
+    msg:
+      - "OTLP gRPC: http://{{ k8s_monitoring_release }}-alloy-receiver.{{ k8s_monitoring_namespace }}.svc:4317"
+      - "OTLP HTTP: http://{{ k8s_monitoring_release }}-alloy-receiver.{{ k8s_monitoring_namespace }}.svc:4318 (traces: /v1/traces)"

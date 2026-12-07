@@ -1,23 +1,42 @@
 ---
-# true = `docker` CLI only (no Python docker-py). Matches cicd_use_docker_cli pattern for urllib3/http+docker issues.
-observability_use_docker_cli: true
+# Observability VM stack (Docker Compose): Grafana + Prometheus + Loki + Tempo (+ node-exporter for the VM).
+# Fed by the in-cluster Grafana Alloy collectors (roles/k8s_monitoring) and any OTLP-capable service.
 
-prometheus_image: "prom/prometheus:latest"
-prometheus_port: 9090
-# TSDB is not PostgreSQL — persist the Prometheus data directory on the VM (official image uses /prometheus).
-observability_prometheus_data_dir: "/srv/prometheus/data"
+observability_base_dir: /opt/observability
+observability_compose_project: observability
 
-grafana_image: "grafana/grafana:latest"
-grafana_port: 3000
-# Plugins / sessions / local state; SQL metadata goes to Patroni when observability_grafana_use_external_postgresql is true.
-observability_grafana_data_dir: "/srv/grafana/data"
-# Same pattern as GitLab/Keycloak: Grafana → Patroni via Terraform lb_ip:postgres_apps_lb_port (19-app-postgres-bootstrap creates DB/user).
-observability_grafana_use_external_postgresql: "{{ apps_postgres_via_lb | default(false) }}"
-grafana_external_db_name: grafana
-grafana_external_db_user: grafana
-grafana_external_db_password: "{{ grafana_postgres_password | default('change-me-grafana-db') }}"
+# Pinned images (bump deliberately; configs below match these majors).
+observability_grafana_image: "grafana/grafana:13.3.2"
+observability_prometheus_image: "prom/prometheus:v3.16.0"
+observability_loki_image: "grafana/loki:3.7.11"
+# Tempo 2.10.x: the 3.x line changed the config format; stay on 2.x until migrated.
+observability_tempo_image: "grafana/tempo:2.10.10"
+observability_node_exporter_image: "prom/node-exporter:v1.13.1"
 
-# Official image; docker.io/library/vault no longer exists (use hashicorp/vault).
-vault_image: "hashicorp/vault:latest"
-# When true, Vault runs `server -dev` with a fixed root token id (vault_lab_root_token from group_vars/all.yml). Set false for a manually initialized Vault.
-vault_dev_mode: true
+# Published ports on the VM (LAN). Grafana is exposed publicly only via the Cloudflare tunnel.
+observability_grafana_port: 3000
+observability_prometheus_port: 9090   # remote-write receiver for Alloy (/api/v1/write) + OTLP metrics
+observability_loki_port: 3100         # push API for Alloy (/loki/api/v1/push)
+observability_tempo_otlp_grpc_port: 4317
+observability_tempo_otlp_http_port: 4318
+observability_node_exporter_port: 9100
+
+# Retention — sized for the 40G VM disk.
+observability_prometheus_retention_time: 15d
+observability_prometheus_retention_size: 12GB
+observability_loki_retention: 168h      # 7 days
+observability_tempo_retention: 72h      # 3 days
+
+observability_cluster_name: uhp-lab
+
+# Grafana
+observability_grafana_root_url: "https://grafana.alienworkspace.dev"
+observability_grafana_admin_user: admin
+# Generated on the VM on first run (never stored in git): {{ observability_base_dir }}/secrets/grafana-admin-password
+observability_grafana_admin_password_file: "{{ observability_base_dir }}/secrets/grafana-admin-password"
+
+# Extra Prometheus scrape jobs (static targets on the LAN), e.g. Patroni REST /metrics.
+observability_extra_scrape_configs: []
+
+# grafana.com dashboards provisioned into the "Kubernetes" / "Infrastructure" folders: {gnet_id, folder, name}.
+observability_grafana_dashboards: []

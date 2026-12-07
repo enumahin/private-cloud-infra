@@ -1,297 +1,132 @@
 ---
-# Ensures PyPI docker SDK + socket; sets docker_socket_url / docker_socket_path (see common docker_socket_ready.yml).
+# Observability VM: Grafana + Prometheus + Loki + Tempo (+ node-exporter) via Docker Compose.
+# Replaces the old docker-run Prometheus/Grafana/dev-Vault/Trivy tasks (Vault runs in-cluster now).
+
 - name: Ensure Docker API is ready for observability containers
   ansible.builtin.include_tasks:
     file: "{{ role_path }}/../common/tasks/docker_socket_ready.yml"
 
-- name: Fail when Grafana external PostgreSQL is enabled without lb_ip
-  ansible.builtin.fail:
-    msg: >-
-      Grafana → Patroni requires Terraform output lb_ip (or set lb_ip in inventory) and playbooks 18-loadbalancer.yml
-      plus 19-app-postgres-bootstrap.yml. Or set observability_grafana_use_external_postgresql: false.
-  when:
-    - observability_grafana_use_external_postgresql | bool
-    - (lb_ip | default('') | string | trim | length) == 0
+- name: Install Docker Compose v2 plugin
+  ansible.builtin.apt:
+    name: docker-compose-v2
+    state: present
+    update_cache: true
+    cache_valid_time: 3600
 
-- name: Ensure Prometheus and Grafana host data directories (bind-mounts survive container recreation)
+- name: Create observability directories
   ansible.builtin.file:
-    path: "{{ item.path }}"
+    path: "{{ observability_base_dir }}/{{ item }}"
     state: directory
-    owner: "{{ item.owner }}"
-    group: "{{ item.group }}"
+    owner: root
+    group: root
     mode: "0755"
   loop:
-    - { path: "{{ observability_prometheus_data_dir }}", owner: "65534", group: "65534" }
-    - { path: "{{ observability_grafana_data_dir }}", owner: "472", group: "472" }
+    - prometheus
+    - loki
+    - tempo
+    - grafana/provisioning/datasources
+    - grafana/provisioning/dashboards
+    - grafana/dashboards
 
-- name: Build Grafana container env for community.docker (PostgreSQL via db-lb when enabled)
-  ansible.builtin.set_fact:
-    observability_grafana_container_env:
-      GF_DATABASE_TYPE: postgres
-      GF_DATABASE_HOST: "{{ lb_ip | default('') | trim }}"
-      GF_DATABASE_PORT: "{{ postgres_apps_lb_port | default(5000) | int | string }}"
-      GF_DATABASE_NAME: "{{ grafana_external_db_name }}"
-      GF_DATABASE_USER: "{{ grafana_external_db_user }}"
-      GF_DATABASE_PASSWORD: "{{ grafana_external_db_password }}"
-      GF_DATABASE_SSL_MODE: disable
-  when: observability_grafana_use_external_postgresql | bool
-  no_log: true
+- name: Create secrets directory (root only)
+  ansible.builtin.file:
+    path: "{{ observability_base_dir }}/secrets"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
 
-# --- Prometheus (docker CLI avoids Python docker-py / http+docker) ---
-- name: Run Prometheus container (docker CLI)
-  when: observability_use_docker_cli | default(true) | bool
+# Generated once on the VM; never in git or on the controller.
+- name: Generate Grafana admin password on first run
   ansible.builtin.shell: |
     set -euo pipefail
-    export DOCKER_HOST="{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
-    export DOCKER_CONFIG=/var/lib/ansible-docker-isolated
-    NAME="prometheus"
-    IMAGE="{{ prometheus_image }}"
-    FMT_NAME='{{ "{{" }}.Names{{ "}}" }}'
-    FMT_RUN='{{ "{{" }}.State.Running{{ "}}" }}'
-    FMT_IMG='{{ "{{" }}.Config.Image{{ "}}" }}'
-    if docker ps -a --format "$FMT_NAME" | grep -qx "$NAME"; then
-      HAVE=$(docker inspect "$NAME" --format "$FMT_IMG" 2>/dev/null || true)
-      if [ -n "$HAVE" ] && [ "$HAVE" != "$IMAGE" ]; then
-        docker rm -f "$NAME"
-      elif docker inspect "$NAME" --format "$FMT_RUN" 2>/dev/null | grep -qx true; then
-        exit 0
-      else
-        docker start "$NAME"
-        exit 0
-      fi
-    fi
-    docker pull "$IMAGE"
-    docker run -d \
-      --name "$NAME" \
-      --restart always \
-      -p {{ prometheus_port | int }}:9090 \
-      -v "{{ observability_prometheus_data_dir }}:/prometheus" \
-      "$IMAGE"
+    umask 077
+    openssl rand -base64 24 | tr -d '\n' > "{{ observability_grafana_admin_password_file }}"
   args:
     executable: /bin/bash
-  register: observability_prom_docker_cli
-  changed_when: >
-    observability_prom_docker_cli.rc == 0 and (
-      (observability_prom_docker_cli.stdout | default('') | trim | length) > 0
-      or (observability_prom_docker_cli.stderr | default('') | trim | length) > 0
-    )
+    creates: "{{ observability_grafana_admin_password_file }}"
 
-- name: Run Prometheus container (community.docker)
-  when: not (observability_use_docker_cli | default(true) | bool)
-  environment:
-    DOCKER_CONFIG: /var/lib/ansible-docker-isolated
-    DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
-  community.docker.docker_container:
-    name: prometheus
-    image: "{{ prometheus_image }}"
-    state: started
-    restart_policy: always
-    tls: false
-    validate_certs: false
-    docker_host: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
-    published_ports:
-      - "{{ prometheus_port }}:9090"
-    volumes:
-      - "{{ observability_prometheus_data_dir }}:/prometheus"
+# Grafana runs as uid 472 and reads the mounted secret file.
+- name: Let the Grafana container read its admin password
+  ansible.builtin.file:
+    path: "{{ observability_grafana_admin_password_file }}"
+    owner: "472"
+    group: root
+    mode: "0400"
 
-# --- Grafana ---
-- name: Run Grafana container (docker CLI)
-  when: observability_use_docker_cli | default(true) | bool
+- name: Render stack configuration
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ observability_base_dir }}/{{ item.dest }}"
+    mode: "0644"
+  loop:
+    - { src: docker-compose.yml.j2, dest: docker-compose.yml, service: "" }
+    - { src: prometheus/prometheus.yml.j2, dest: prometheus/prometheus.yml, service: prometheus }
+    - { src: loki/loki.yaml.j2, dest: loki/loki.yaml, service: loki }
+    - { src: tempo/tempo.yaml.j2, dest: tempo/tempo.yaml, service: tempo }
+    - { src: grafana/provisioning/datasources/datasources.yaml.j2, dest: grafana/provisioning/datasources/datasources.yaml, service: grafana }
+    - { src: grafana/provisioning/dashboards/dashboards.yaml.j2, dest: grafana/provisioning/dashboards/dashboards.yaml, service: grafana }
+  loop_control:
+    label: "{{ item.dest }}"
+  register: observability_rendered
+
+- name: Create dashboard folders
+  ansible.builtin.file:
+    path: "{{ observability_base_dir }}/grafana/dashboards/{{ item }}"
+    state: directory
+    mode: "0755"
+  loop: "{{ observability_grafana_dashboards | map(attribute='folder') | unique | list }}"
+
+# grafana.com exports use ${DS_PROMETHEUS}/${DS_LOKI} inputs; pin them to the provisioned datasource uids.
+- name: Download grafana.com dashboards
   ansible.builtin.shell: |
     set -euo pipefail
-    export DOCKER_HOST="{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
-    export DOCKER_CONFIG=/var/lib/ansible-docker-isolated
-    NAME="grafana"
-    IMAGE="{{ grafana_image }}"
-    FMT_NAME='{{ "{{" }}.Names{{ "}}" }}'
-    FMT_RUN='{{ "{{" }}.State.Running{{ "}}" }}'
-    FMT_IMG='{{ "{{" }}.Config.Image{{ "}}" }}'
-    if docker ps -a --format "$FMT_NAME" | grep -qx "$NAME"; then
-      HAVE=$(docker inspect "$NAME" --format "$FMT_IMG" 2>/dev/null || true)
-      if [ -n "$HAVE" ] && [ "$HAVE" != "$IMAGE" ]; then
-        docker rm -f "$NAME"
-      elif docker inspect "$NAME" --format "$FMT_RUN" 2>/dev/null | grep -qx true; then
-        exit 0
-      else
-        docker start "$NAME"
-        exit 0
-      fi
-    fi
-    docker pull "$IMAGE"
-    docker run -d \
-      --name "$NAME" \
-      --restart always \
-      -p {{ grafana_port | int }}:3000 \
-      -v "{{ observability_grafana_data_dir }}:/var/lib/grafana" \
-    {% if observability_grafana_use_external_postgresql | bool %}
-      -e "GF_DATABASE_TYPE=postgres" \
-      -e "GF_DATABASE_HOST={{ lb_ip | trim }}" \
-      -e "GF_DATABASE_PORT={{ postgres_apps_lb_port | default(5000) | int }}" \
-      -e "GF_DATABASE_NAME={{ grafana_external_db_name }}" \
-      -e "GF_DATABASE_USER={{ grafana_external_db_user }}" \
-      -e "GF_DATABASE_PASSWORD={{ grafana_external_db_password }}" \
-      -e "GF_DATABASE_SSL_MODE=disable" \
-    {% endif %}
-      "$IMAGE"
+    dest="{{ observability_base_dir }}/grafana/dashboards/{{ item.folder }}/{{ item.name }}.json"
+    tmp="$(mktemp)"
+    curl -fsSL "https://grafana.com/api/dashboards/{{ item.gnet_id }}/revisions/latest/download" -o "$tmp"
+    sed -i -e 's/\${DS_PROMETHEUS}/prometheus/g' -e 's/\${DS__VICTORIAMETRICS-PROD-ALL}/prometheus/g' \
+           -e 's/\${DS_LOKI}/loki/g' "$tmp"
+    if [ -f "$dest" ] && cmp -s "$tmp" "$dest"; then rm -f "$tmp"; echo unchanged; else install -m 0644 "$tmp" "$dest"; rm -f "$tmp"; echo updated; fi
   args:
     executable: /bin/bash
-  register: observability_grafana_docker_cli
-  changed_when: >
-    observability_grafana_docker_cli.rc == 0 and (
-      (observability_grafana_docker_cli.stdout | default('') | trim | length) > 0
-      or (observability_grafana_docker_cli.stderr | default('') | trim | length) > 0
-    )
-  no_log: "{{ observability_grafana_use_external_postgresql | bool }}"
+  loop: "{{ observability_grafana_dashboards }}"
+  loop_control:
+    label: "{{ item.folder }}/{{ item.name }} ({{ item.gnet_id }})"
+  register: observability_dashboards
+  changed_when: "'updated' in observability_dashboards.stdout"
 
-- name: Run Grafana container (community.docker)
-  when: not (observability_use_docker_cli | default(true) | bool)
-  environment:
-    DOCKER_CONFIG: /var/lib/ansible-docker-isolated
-    DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
-  community.docker.docker_container:
-    name: grafana
-    image: "{{ grafana_image }}"
-    state: started
-    restart_policy: always
-    tls: false
-    validate_certs: false
-    docker_host: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
-    published_ports:
-      - "{{ grafana_port }}:3000"
-    volumes:
-      - "{{ observability_grafana_data_dir }}:/var/lib/grafana"
-    env: "{{ observability_grafana_container_env if (observability_grafana_use_external_postgresql | bool) else omit }}"
-  no_log: "{{ observability_grafana_use_external_postgresql | bool }}"
+- name: Start observability stack
+  ansible.builtin.command:
+    argv: [docker, compose, --project-directory, "{{ observability_base_dir }}", up, -d, --remove-orphans]
+  register: observability_up
+  changed_when: "'Started' in observability_up.stderr or 'Recreated' in observability_up.stderr or 'Created' in observability_up.stderr"
 
-# --- Vault (lab dev) ---
-- name: Run Vault container — lab dev (docker CLI)
-  when:
-    - observability_use_docker_cli | default(true) | bool
-    - vault_dev_mode | bool
-  ansible.builtin.shell: |
-    set -euo pipefail
-    export DOCKER_HOST="{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
-    export DOCKER_CONFIG=/var/lib/ansible-docker-isolated
-    NAME="vault"
-    IMAGE="{{ vault_image }}"
-    FMT_NAME='{{ "{{" }}.Names{{ "}}" }}'
-    FMT_RUN='{{ "{{" }}.State.Running{{ "}}" }}'
-    FMT_IMG='{{ "{{" }}.Config.Image{{ "}}" }}'
-    if docker ps -a --format "$FMT_NAME" | grep -qx "$NAME"; then
-      HAVE=$(docker inspect "$NAME" --format "$FMT_IMG" 2>/dev/null || true)
-      if [ -n "$HAVE" ] && [ "$HAVE" != "$IMAGE" ]; then
-        docker rm -f "$NAME"
-      elif docker inspect "$NAME" --format "$FMT_RUN" 2>/dev/null | grep -qx true; then
-        exit 0
-      else
-        docker start "$NAME"
-        exit 0
-      fi
-    fi
-    docker pull "$IMAGE"
-    docker run -d \
-      --name "$NAME" \
-      --restart always \
-      --cap-add IPC_LOCK \
-      -p 8200:8200 \
-      -e "VAULT_DEV_ROOT_TOKEN_ID={{ vault_lab_root_token | default('change-me-vault-lab-token') }}" \
-      -e "VAULT_DEV_LISTEN_ADDRESS=0.0.0.0:8200" \
-      "$IMAGE"
-  args:
-    executable: /bin/bash
-  register: observability_vault_docker_cli
-  changed_when: >
-    observability_vault_docker_cli.rc == 0 and (
-      (observability_vault_docker_cli.stdout | default('') | trim | length) > 0
-      or (observability_vault_docker_cli.stderr | default('') | trim | length) > 0
-    )
+- name: Restart services whose configuration changed
+  ansible.builtin.command:
+    argv: [docker, compose, --project-directory, "{{ observability_base_dir }}", restart, "{{ item }}"]
+  # Bind-mounted config files are not detected by `compose up`; restart what changed.
+  loop: >-
+    {{ observability_rendered.results | selectattr('changed') | map(attribute='item.service')
+       | select | unique | list }}
 
-- name: Run Vault container (lab dev — community.docker)
-  when:
-    - not (observability_use_docker_cli | default(true) | bool)
-    - vault_dev_mode | bool
-  environment:
-    DOCKER_CONFIG: /var/lib/ansible-docker-isolated
-    DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
-  community.docker.docker_container:
-    name: vault
-    image: "{{ vault_image }}"
-    state: started
-    restart_policy: always
-    tls: false
-    validate_certs: false
-    docker_host: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
-    published_ports:
-      - "8200:8200"
-    capabilities:
-      - IPC_LOCK
-    env:
-      VAULT_DEV_ROOT_TOKEN_ID: "{{ vault_lab_root_token | default('change-me-vault-lab-token') }}"
-      VAULT_DEV_LISTEN_ADDRESS: "0.0.0.0:8200"
+- name: Wait for services to become ready
+  ansible.builtin.uri:
+    url: "{{ item }}"
+    status_code: 200
+  register: observability_ready
+  until: observability_ready.status == 200
+  retries: 30
+  delay: 5
+  loop:
+    - "http://127.0.0.1:{{ observability_prometheus_port }}/-/ready"
+    - "http://127.0.0.1:{{ observability_loki_port }}/ready"
+    - "http://127.0.0.1:{{ observability_grafana_port }}/api/health"
+    - "http://127.0.0.1:3200/ready"
 
-# --- Vault (production image defaults) ---
-- name: Run Vault container — production (docker CLI)
-  when:
-    - observability_use_docker_cli | default(true) | bool
-    - not (vault_dev_mode | bool)
-  ansible.builtin.shell: |
-    set -euo pipefail
-    export DOCKER_HOST="{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
-    export DOCKER_CONFIG=/var/lib/ansible-docker-isolated
-    NAME="vault"
-    IMAGE="{{ vault_image }}"
-    FMT_NAME='{{ "{{" }}.Names{{ "}}" }}'
-    FMT_RUN='{{ "{{" }}.State.Running{{ "}}" }}'
-    FMT_IMG='{{ "{{" }}.Config.Image{{ "}}" }}'
-    if docker ps -a --format "$FMT_NAME" | grep -qx "$NAME"; then
-      HAVE=$(docker inspect "$NAME" --format "$FMT_IMG" 2>/dev/null || true)
-      if [ -n "$HAVE" ] && [ "$HAVE" != "$IMAGE" ]; then
-        docker rm -f "$NAME"
-      elif docker inspect "$NAME" --format "$FMT_RUN" 2>/dev/null | grep -qx true; then
-        exit 0
-      else
-        docker start "$NAME"
-        exit 0
-      fi
-    fi
-    docker pull "$IMAGE"
-    docker run -d \
-      --name "$NAME" \
-      --restart always \
-      --cap-add IPC_LOCK \
-      -p 8200:8200 \
-      "$IMAGE"
-  args:
-    executable: /bin/bash
-  register: observability_vault_prod_docker_cli
-  changed_when: >
-    observability_vault_prod_docker_cli.rc == 0 and (
-      (observability_vault_prod_docker_cli.stdout | default('') | trim | length) > 0
-      or (observability_vault_prod_docker_cli.stderr | default('') | trim | length) > 0
-    )
-
-- name: Run Vault container (production — community.docker)
-  when:
-    - not (observability_use_docker_cli | default(true) | bool)
-    - not (vault_dev_mode | bool)
-  environment:
-    DOCKER_CONFIG: /var/lib/ansible-docker-isolated
-    DOCKER_HOST: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
-  community.docker.docker_container:
-    name: vault
-    image: "{{ vault_image }}"
-    state: started
-    restart_policy: always
-    tls: false
-    validate_certs: false
-    docker_host: "{{ docker_socket_url | default('unix:///var/run/docker.sock', true) }}"
-    published_ports:
-      - "8200:8200"
-    capabilities:
-      - IPC_LOCK
-
-- name: Install Trivy
-  ansible.builtin.shell: |
-    curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh
-  args:
-    creates: /usr/local/bin/trivy
+- name: Show endpoints
+  ansible.builtin.debug:
+    msg:
+      - "Grafana: {{ observability_grafana_root_url }} (LAN http://{{ ansible_host }}:{{ observability_grafana_port }}), admin password in {{ observability_grafana_admin_password_file }} on {{ inventory_hostname }}"
+      - "Prometheus remote-write: http://{{ ansible_host }}:{{ observability_prometheus_port }}/api/v1/write"
+      - "Loki push: http://{{ ansible_host }}:{{ observability_loki_port }}/loki/api/v1/push"
+      - "Tempo OTLP: grpc {{ ansible_host }}:{{ observability_tempo_otlp_grpc_port }}, http http://{{ ansible_host }}:{{ observability_tempo_otlp_http_port }}"
