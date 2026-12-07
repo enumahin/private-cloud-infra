@@ -30,6 +30,11 @@
     path: "{{ cloudflared_credentials_file_effective }}"
   register: cloudflared_cred_stat
 
+# Track presence in a fact: a skipped task with `register:` overwrites the variable (no .stat).
+- name: Record whether tunnel credentials are present
+  ansible.builtin.set_fact:
+    cloudflared_cred_present: "{{ cloudflared_cred_stat.stat.exists }}"
+
 - name: Discover tunnel credentials in user home directories
   ansible.builtin.find:
     paths:
@@ -43,7 +48,7 @@
   register: cloudflared_cred_search
   when:
     - (cloudflared_credentials_file | default('') | trim | length) == 0
-    - not cloudflared_cred_stat.stat.exists
+    - not (cloudflared_cred_present | bool)
 
 - name: Install tunnel credentials into root cloudflared dir when found elsewhere
   ansible.builtin.copy:
@@ -55,22 +60,27 @@
   when:
     - (cloudflared_credentials_file | default('') | trim | length) == 0
     - (cloudflared_cred_search.files | default([]) | length) > 0
-    - not cloudflared_cred_stat.stat.exists
+    - not (cloudflared_cred_present | bool)
   loop_control:
     label: "{{ item.path }}"
 
 - name: Re-stat cloudflared tunnel credentials after local discovery
   ansible.builtin.stat:
     path: "{{ cloudflared_credentials_file_effective }}"
-  register: cloudflared_cred_stat
+  register: cloudflared_cred_restat
   when:
     - cloudflared_cred_search is defined
     - not cloudflared_cred_search.skipped | default(false)
     - (cloudflared_cred_search.files | default([]) | length) > 0
 
+- name: Update credentials presence after local discovery
+  ansible.builtin.set_fact:
+    cloudflared_cred_present: "{{ cloudflared_cred_restat.stat.exists }}"
+  when: cloudflared_cred_restat.stat is defined
+
 - name: Migrate tunnel credentials from previous host when missing here
   when:
-    - not cloudflared_cred_stat.stat.exists
+    - not (cloudflared_cred_present | bool)
     - (cloudflared_credentials_migrate_from | default('') | trim | length) > 0
     - cloudflared_credentials_migrate_from != inventory_hostname
   block:
@@ -93,7 +103,11 @@
     - name: Re-stat credentials after migration
       ansible.builtin.stat:
         path: "{{ cloudflared_credentials_file_effective }}"
-      register: cloudflared_cred_stat
+      register: cloudflared_cred_migrated_stat
+
+    - name: Update credentials presence after migration
+      ansible.builtin.set_fact:
+        cloudflared_cred_present: "{{ cloudflared_cred_migrated_stat.stat.exists }}"
 
 - name: Fail when tunnel credentials file is missing
   ansible.builtin.fail:
@@ -106,7 +120,7 @@
       Set cloudflared_tunnel_id in group_vars/proxmox.yml, then:
         cloudflared tunnel route dns {{ cloudflared_tunnel_name }} {{ cloudflared_gitlab_hostname }}
         cloudflared tunnel route dns {{ cloudflared_tunnel_name }} {{ cloudflared_proxmox_hostname }}
-  when: not cloudflared_cred_stat.stat.exists
+  when: not (cloudflared_cred_present | bool)
 
 - name: Install cloudflared package
   ansible.builtin.apt:
@@ -145,24 +159,23 @@
     state: directory
     mode: "0755"
 
-# Tunnel host must resolve uhp.zhenus.local (often not in public DNS; .local is LAN-only).
-- name: Map UHP local hostname on tunnel host (/etc/hosts)
+# Origins may use LAN-only names (*.lab.local, *.zhenus.local) that public DNS cannot resolve.
+- name: Map origin hostnames on tunnel host (/etc/hosts)
   ansible.builtin.lineinfile:
     path: /etc/hosts
-    regexp: '^\S+\s+{{ cloudflared_uhp_local_hostname | regex_escape }}(\s|$)'
-    line: "{{ cloudflared_uhp_local_ip }} {{ cloudflared_uhp_local_hostname }}"
+    regexp: '^\S+\s+{{ item.names[0] | regex_escape }}(\s|$)'
+    line: "{{ item.ip }}{{ item.separator | default(cloudflared_hosts_separator) }}{{ item.names | join(' ') }}"
     state: present
-  when:
-    - cloudflared_uhp_enabled | default(false) | bool
-    - cloudflared_uhp_manage_hosts_entry | default(true) | bool
+  loop: "{{ cloudflared_hosts_entries }}"
+  loop_control:
+    label: "{{ item.ip }} {{ item.names | join(' ') }}"
 
-- name: Remind operator to create Cloudflare DNS route for UHP (zhenus.com zone)
+- name: Remind operator that each ingress hostname needs a Cloudflare DNS route
   ansible.builtin.debug:
     msg: >-
-      One-time (needs cert.pem with rights on zhenus.com):
-      cloudflared tunnel route dns {{ cloudflared_tunnel_name }} {{ cloudflared_uhp_hostname }}
-      Or add Public Hostname {{ cloudflared_uhp_hostname }} in Zero Trust → Tunnels.
-  when: cloudflared_uhp_enabled | default(false) | bool
+      New hostnames need a one-time DNS route (cert.pem with rights on the zone):
+      cloudflared tunnel route dns {{ cloudflared_tunnel_name }} <hostname>
+      — or add the Public Hostname in Zero Trust → Tunnels.
 
 - name: Render cloudflared tunnel config
   ansible.builtin.template:
@@ -205,11 +218,4 @@
 
 - name: Show public service URLs
   ansible.builtin.debug:
-    msg: >-
-      Cloudflare Tunnel (on {{ inventory_hostname }}):
-      https://{{ cloudflared_gitlab_hostname }},
-      https://{{ cloudflared_registry_hostname }},
-      https://{{ cloudflared_sonar_hostname }},
-      https://{{ cloudflared_proxmox_hostname }},
-      https://{{ cloudflared_argocd_hostname }},
-      {% if cloudflared_uhp_enabled | default(false) | bool %}https://{{ cloudflared_uhp_hostname }} → {{ cloudflared_uhp_origin }},{% endif %}
+    msg: "Cloudflare Tunnel on {{ inventory_hostname }}: {{ cloudflared_ingress | map(attribute='hostname') | map('regex_replace', '^', 'https://') | join(', ') }}"

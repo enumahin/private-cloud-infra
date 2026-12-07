@@ -18,6 +18,20 @@ k8s_ufw_allow_kubelet_from_masters: true
 # Kubernetes apt repo (pkgs.k8s.io) — must match a supported minor (see kubernetes.io "Installing kubeadm").
 k8s_apt_version: "v1.33"
 
+# Exact package version (e.g. "1.33.13-1.1") for kubelet/kubeadm/kubectl, then apt-mark hold.
+# Empty = newest in k8s_apt_version. Pin it when joining nodes to an existing cluster: kubelet must not be newer than the API server.
+k8s_package_version: ""
+k8s_apt_package_list: >-
+  {%- if k8s_package_version | trim | length > 0 -%}
+  kubelet={{ k8s_package_version }} kubeadm={{ k8s_package_version }} kubectl={{ k8s_package_version }}
+  {%- else -%}
+  kubelet kubeadm kubectl
+  {%- endif -%}
+
+# Extra packages on every node (nfs-common: mount NFS PVs from the nfs-client StorageClass).
+k8s_node_extra_packages:
+  - nfs-common
+
 # Tried in order until kubelet installs; override in group_vars/k8s.yml if you must pin one minor.
 k8s_apt_versions_to_try:
   - "{{ k8s_apt_version }}"

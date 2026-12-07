@@ -38,6 +38,9 @@ gitlab_memory_constrained: true
 gitlab_use_external_postgresql: false
 # When using external PG: gitlab_external_db_use_single_patroni_haproxy: true = first `databases` host :5000 only (else lb_ip).
 
+# SonarQube removed from ci-cd (2026-12-07): container + image deleted to free CPU/RAM for GitLab.
+# Data kept at /srv/sonarqube on ci-cd. Set true and re-run 03-ci-cd.yml to bring it back.
+run_sonarqube: false
 sonarqube_image: "sonarqube:community"
 sonarqube_port: 9000
 sonarqube_data_dir: "/srv/sonarqube"

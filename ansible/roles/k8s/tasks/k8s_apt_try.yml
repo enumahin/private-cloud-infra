@@ -48,7 +48,8 @@
     export DEBIAN_FRONTEND=noninteractive
     apt-get update
     apt-get -f install -y || true
-    apt-get install -y kubelet kubeadm kubectl
+    apt-get install -y --allow-change-held-packages {{ k8s_apt_package_list }}
+    {% if k8s_package_version | default('') | trim | length > 0 %}apt-mark hold kubelet kubeadm kubectl{% endif %}
   args:
     executable: /bin/bash
   register: k8s_k8s_pkg_install
@@ -73,7 +74,8 @@
         export DEBIAN_FRONTEND=noninteractive
         apt-get update
         apt-get -f install -y || true
-        apt-get install -y kubelet kubeadm kubectl
+        apt-get install -y --allow-change-held-packages {{ k8s_apt_package_list }}
+        {% if k8s_package_version | default('') | trim | length > 0 %}apt-mark hold kubelet kubeadm kubectl{% endif %}
       args:
         executable: /bin/bash
       register: k8s_k8s_pkg_install

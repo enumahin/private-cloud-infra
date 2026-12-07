@@ -25,6 +25,8 @@ k8s_apiserver_advertise_address: "{{ hostvars[groups['k8s_master'][0]]['ansible_
 # Optional if apt cannot see kubelet: k8s_apt_versions_to_try: ["v1.32"]  OR  k8s_apt_include_arch: true
 # Optional mirror: k8s_apt_base_url: "https://pkgs.kubernetes.io"
 k8s_pod_network_cidr: "10.244.0.0/16"
+# Live cluster (master + worker1) runs 1.33.13 — new nodes must match (kubelet <= apiserver).
+k8s_package_version: "1.33.13-1.1"
 # Flannel manifest matches 10.244.0.0/16; if you change k8s_pod_network_cidr, set k8s_install_flannel_cni: false and install a matching CNI manually.
 k8s_install_flannel_cni: true
 kubeadm_token_ttl: "24h"

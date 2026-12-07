@@ -33,14 +33,26 @@ cloudflared_argocd_use_k8s_connector: true
 # Legacy: set true only if you also route Argo CD from the host tunnel → ingress NodePort.
 cloudflared_route_argocd_via_ci_cd: false
 
-# Public hostname (Cloudflare zone zhenus.com) → LAN name resolved on the tunnel host.
-cloudflared_uhp_enabled: false
-cloudflared_uhp_hostname: uhp.zhenus.com
-cloudflared_uhp_local_hostname: uhp.zhenus.local
-cloudflared_uhp_local_ip: "192.168.1.80"
-cloudflared_uhp_local_port: 30000
-# Origin URL cloudflared dials (default: http://uhp.zhenus.local:30000).
-cloudflared_uhp_origin: "http://{{ cloudflared_uhp_local_hostname }}:{{ cloudflared_uhp_local_port }}"
-cloudflared_uhp_http_host_header: "{{ cloudflared_uhp_hostname }}"
-# Ensure the Proxmox host can resolve the .local name (dnsmasq may not run here).
-cloudflared_uhp_manage_hosts_entry: true
+# ------------------------------------------------------------------------------
+# Tunnel ingress (rendered in order into config.yml; a catch-all is appended).
+# Each rule: hostname, service, optional origin_request (dict → originRequest, e.g.
+# noTLSVerify: true, httpHostHeader: foo.lab.local). Override the whole list in group_vars.
+# ------------------------------------------------------------------------------
+cloudflared_ingress:
+  - hostname: "{{ cloudflared_gitlab_hostname }}"
+    service: "{{ cloudflared_gitlab_origin }}"
+  - hostname: "{{ cloudflared_registry_hostname }}"
+    service: "{{ cloudflared_registry_origin }}"
+  - hostname: "{{ cloudflared_sonar_hostname }}"
+    service: "{{ cloudflared_sonar_origin }}"
+  - hostname: "{{ cloudflared_proxmox_hostname }}"
+    service: "{{ cloudflared_proxmox_origin }}"
+    origin_request:
+      noTLSVerify: "{{ cloudflared_proxmox_no_tls_verify }}"
+cloudflared_ingress_fallback_service: "http_status:404"
+
+# /etc/hosts lines on the tunnel host so origins can use LAN-only names (*.lab.local, *.zhenus.local).
+# Each entry: ip + names (list). The whole line is owned by the first name — keep names together
+# exactly as they should appear. Empty = do not touch /etc/hosts.
+cloudflared_hosts_entries: []
+cloudflared_hosts_separator: " "

@@ -154,6 +154,12 @@
       changed_when: false
       failed_when: false
 
+    - name: Install extra node packages (e.g. nfs-common for NFS PVs)
+      ansible.builtin.apt:
+        name: "{{ k8s_node_extra_packages }}"
+        state: present
+      when: k8s_node_extra_packages | default([]) | length > 0
+
     - name: Install and start containerd (same as apt install containerd + systemctl)
       ansible.builtin.include_tasks:
         file: k8s_containerd_runtime.yml
