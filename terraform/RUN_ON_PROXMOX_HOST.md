@@ -1,20 +1,26 @@
 # Run Terraform on the Proxmox host (workaround for "no route to host" on Mac)
 
-If Terraform from your Mac fails with `dial tcp 192.168.0.108:8006: connect: no route to host` while SSH/curl work, run Terraform **on the Proxmox host** and use the API at localhost.
+If Terraform from your Mac fails with `dial tcp 192.168.1.108:8006: connect: no route to host` while SSH/curl work, run Terraform **on the Proxmox host** and use the API at localhost.
 
 ## One-time setup on the Proxmox host
 
-**1. From your Mac: copy terraform to the host**
+**1. From your Mac: sync terraform to the host**
+
+Use `rsync` with excludes — **never** `scp -r` over an existing `/root/terraform`, which would overwrite the host's `terraform.tfvars` (credentials, SSH keys) and could clobber state:
 
 ```bash
 cd /path/to/proxmox-private-cloud
-scp -r terraform root@192.168.0.108:/root/
+rsync -a --delete --exclude .terraform --exclude '*.tfstate*' --exclude terraform.tfvars \
+  --exclude env.local --exclude '*.log' --exclude .terraform.lock.hcl --exclude .gitignore \
+  -e "ssh -i ~/.ssh/id_ed25519_enumahin -o IdentitiesOnly=yes" terraform/ root@192.168.1.108:/root/terraform/
 ```
+
+Back up first when in doubt: `ssh root@192.168.1.108 'cp -a /root/terraform /root/terraform-backup-$(date +%Y%m%d-%H%M%S)'`. (`/home/devops/terraform` on the host is an **old copy** with `192.168.11.x` defaults — never apply from it.)
 
 **2. SSH into Proxmox**
 
 ```bash
-ssh root@192.168.0.108
+ssh root@192.168.1.108
 ```
 
 **3. On the Proxmox host: install Terraform**
@@ -45,9 +51,9 @@ terraform plan
 terraform apply
 ```
 
-State is stored under `/root/terraform/`. To run Terraform again after editing on your Mac, copy the dir again: `scp -r terraform root@192.168.0.108:/root/` then SSH and run `terraform plan` / `apply` from `/root/terraform`.
+State is stored under `/root/terraform/` (and backed up nightly by PBS — [../BACKUP_AND_RESTORE.md](../BACKUP_AND_RESTORE.md)). After editing on your Mac, re-run the `rsync` above, then `terraform plan` / `apply` from `/root/terraform`.
 
-**VMs and LXCs (provider 3.x):** Default create is **4 QEMU VMs** (k8s-master, k8s-worker1, ci-cd, localstack) and **4 LXCs** (db1–db3 + **db-lb**) by full clone from `vm_template` on **vmbr0 / 192.168.1.0/24** (`use_az_bridges = false`). Optional: `k8s_worker_count = 2` for worker2; `create_observability_vm = true` for a dedicated obs VM. Separate AZ bridges: create vmbr10/11/12 and set `use_az_bridges = true`.
+**VMs and LXCs (provider 3.x):** the code mirrors the live guests — VMs `k8s-master` (105), `k8s-worker1` (106), `ci-cd` (107) from `Template`; `k8s-worker2` (108), `observability` (110), `dhis2` (111) from the cloud-init template `ubuntu-2404-32g` (9001); LXCs db1–db3 (101–103), **db-lb** (104), **ci-db** (112). LocalStack is off (`create_localstack_vm = false`). See [README.md § Live-aligned state](README.md#live-aligned-state-and-drift-policy).
 
 **If you see "vm '113' not found" (or similar) for `proxmox_lxc.db2` / `proxmox_lxc.db3`:** The state references LXCs that no longer exist on Proxmox. Remove them from state so Terraform will create new ones: `terraform state rm 'proxmox_lxc.db2'` and `terraform state rm 'proxmox_lxc.db3'`, then run `terraform plan` and `terraform apply` again.
 

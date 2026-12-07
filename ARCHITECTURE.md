@@ -126,7 +126,8 @@ See **[README.md](README.md)** for the high-level Mermaid diagram.
 | Helm            | Package K8s apps & platform   | Charts in Git → ArgoCD applies   |
 | TypeScript      | Pulumi, CDK8s, React UI       | Workstation                      |
 | Istio           | Service mesh                  | K8s (ArgoCD/Helm)                |
-| Observability   | Prometheus, Grafana, Loki, Tempo | K8s (ArgoCD/Helm)             |
+| Observability   | Prometheus, Grafana, Loki, Tempo | Observability VM (Docker Compose, `04-observability.yml`); Alloy collectors in K8s ([OBSERVABILITY.md](OBSERVABILITY.md)) |
+| Backups         | Proxmox Backup Server         | Proxmox host → USB datastore ([BACKUP_AND_RESTORE.md](BACKUP_AND_RESTORE.md)) |
 | Trivy           | Image/VM scanning             | GitLab CI + optional in-cluster  |
 | Falco / Tetragon| Runtime security              | K8s (ArgoCD/Helm)                |
 | Kyverno / OPA   | Policy                        | K8s (ArgoCD/Helm)                |
@@ -138,29 +139,36 @@ See **[README.md](README.md)** for the high-level Mermaid diagram.
 
 1. **Terraform** — Apply single-LAN defaults → VMs/LXCs on vmbr0; outputs for Ansible.
 2. **Python** — Dynamic inventory reads Terraform outputs (with `az`).
-3. **Ansible** — Playbooks in **[ansible/README.md](ansible/README.md#safest-run-order)**: base → K8s → Patroni (`05`) → db-lb (`18`) → app DB bootstrap (`19`) → CI/CD → ingress → Argo CD (`13`). Skip `04-observability.yml` (no obs VM).
+3. **Ansible** — Playbooks in **[ansible/README.md](ansible/README.md#safest-run-order)**: base → K8s → Patroni (`05`) → db-lb (`18`) → app DB bootstrap (`19`) → CI/CD → observability (`04`, VM stack + in-cluster Alloy) → ingress → Argo CD (`13`).
 4. **GitLab CI** — Build, test, Trivy, SonarQube; update Git for ArgoCD.
 5. **Argo CD** — Installed by **`13-app-deployments.yml`**; syncs **`gitops/`** (Istio, observability, security, chaos, apps).
-6. **Istio / Observability / Security / Chaos** — In-cluster via GitOps.
+6. **Observability** — Alloy in the cluster ships logs/metrics/traces to the observability VM (Grafana at `grafana.alienworkspace.dev`). **Istio / Security / Chaos** — in-cluster via GitOps.
 7. **Go CLI** — Start/stop LXCs, check DB replication, failover tests.
 
 ---
 
-## 5. Resource Allocation (32GB Proxmox)
+## 5. Resource Allocation (64 GiB Proxmox host)
 
-| Component           | RAM (MB) | Notes |
-|--------------------|----------|--------|
-| Proxmox host       | 32GB     | Total |
-| k8s-master         | 7168     | 7 GB |
-| k8s-worker1        | 5120     | 5 GB |
-| localstack         | 2048     | |
-| ci-cd              | 12288    | 12 GB |
-| db-lb              | 512      | LXC |
-| db1, db2, db3      | 3×1024   | LXC |
-| **Guest total**    | ~31 GB   | Tight; host needs buffer — no worker2/obs VM |
+Host: i5-12400F (6C/12T), **64 GiB** RAM, `local-lvm` LVM-thin pool (~816 GB). Sizes below are the **live** values that Terraform now mirrors (see [terraform/README.md](terraform/README.md)).
 
-- Prefer lean in-cluster observability (single-replica Prometheus/Grafana where acceptable).
-- Start SonarQube only when running quality gates if CI-CD RAM is under pressure.
+| Guest | VMID | Type | RAM | vCPU | Disk | IP |
+|-------|------|------|-----|------|------|----|
+| k8s-master | 105 | VM | 4 GiB | 2 | 68G | .80 |
+| k8s-worker1 | 106 | VM | 9 GiB ¹ | 2 | 68G | .81 |
+| k8s-worker2 | 108 | VM (cloud-init) | 12 GiB | 2 | 32G | .90 |
+| ci-cd (GitLab + runner) | 107 | VM | 12 GiB | 4 | 240G | .83 |
+| observability | 110 | VM (cloud-init) | 6 GiB | 2 | 40G | .91 |
+| dhis2 | 111 | VM (cloud-init) | 6 GiB | 2 | 32G | .92 |
+| db1 / db2 / db3 | 101–103 | LXC | 2 GiB each | 1 | 60G / 40G / 60G | .85–.87 |
+| db-lb | 104 | LXC | 512 MiB | 1 | 8G | .84 |
+| nexus-server (not in Terraform) | 109 | LXC | 2 GiB | 1 | 60G | .88 |
+| ci-db | 112 | LXC (unprivileged) | 1 GiB + 512 MiB swap | 2 | 8G | .89 |
+| **Total allocated** | | | **~58.5 GiB** | | | |
+
+¹ Staged on Proxmox; applies at the worker's next reboot (7120 MB until then).
+
+- VMs have ballooning off, so their RAM is reserved in full; LXC limits are caps (actual use ~3 GiB). Keep ≥4 GiB for the host, NFS and PBS.
+- The thin pool is overcommitted by design (virtual sizes > pool). Trim LXCs/pgBackRest periodically (`pct fstrim <id>`, `fstrim /srv/pgbackrest`) and watch `lvs pve/data`.
 
 ---
 
@@ -177,5 +185,6 @@ See **[README.md](README.md)** for the high-level Mermaid diagram.
 ## 7. Summary
 
 - **Multi-AZ**: Logical labels on one LAN (`192.168.1.0/24` / `vmbr0`); no separate AZ bridges by default.
-- **Guests**: master, one worker, localstack, ci-cd, db-lb, db1–3 — no worker2 or observability VM.
-- **Observability**: In-cluster via GitOps. All listed technologies remain part of one coherent 32GB-lab workflow.
+- **Guests**: master + two workers, ci-cd, observability, dhis2 (VMs); db1–3, db-lb, ci-db, nexus-server (LXCs). LocalStack was removed.
+- **Observability**: dedicated VM (Grafana/Prometheus/Loki/Tempo) fed by in-cluster Alloy.
+- **Backups**: PBS on the host, nightly, to a USB datastore; PostgreSQL PITR via pgBackRest.

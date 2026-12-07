@@ -11,7 +11,7 @@ This directory contains host configuration and platform service deployment for t
 - `group_vars/`: group-level configuration for each service domain
 - `inventory/group_vars` → symlink to `../group_vars` so **dynamic inventory** loads `group_vars` (Ansible resolves `group_vars` next to the inventory script)
 - `roles/`: reusable automation units (K8s, CI/CD, observability, storage, etc.)
-- `playbooks/`: ordered execution entry points (`01` through `19`; **see [Safest run order](#safest-run-order)** — numeric sort alone is not safe)
+- `playbooks/`: ordered execution entry points (`01` through `23`; **see [Safest run order](#safest-run-order)** — numeric sort alone is not safe)
 - `ansible.cfg`: default inventory, roles path, `remote_tmp` for ZFS/NFS-friendly temp files.
 
 ### Secrets (`group_vars/*_secrets.yml` and Ansible Vault)
@@ -51,7 +51,7 @@ Base platform:
 1. `01-setup.yml` - common packages and Docker
 2. `02-k8s.yml` - kubeadm/kubelet/kubectl and cluster node prep
 3. `03-ci-cd.yml` - CI/CD services
-4. `04-observability.yml` - optional Docker obs VM stack (skip by default; use GitOps in-cluster)
+4. `04-observability.yml` - **observability VM** (Grafana, Prometheus, Loki, Tempo via Docker Compose) **+ in-cluster Alloy collectors** (`k8s_monitoring`); see [../OBSERVABILITY.md](../OBSERVABILITY.md)
 5. `05-databases.yml` - PostgreSQL HA (etcd + Patroni + HAProxy)
 6. `06-localstack.yml` - LocalStack service VM
 
@@ -70,7 +70,8 @@ Enterprise layers:
 17. `17-keycloak.yml` - Keycloak (Bitnami Helm chart; OIDC/identity)
 18. `18-loadbalancer.yml` - HAProxy LXC in front of db1–db3 (`terraform` module **`lb`**)
 19. `19-app-postgres-bootstrap.yml` - app DBs/users on Patroni (**default:** **`lb_ip`:`postgres_apps_lb_port`** through **`18-loadbalancer.yml`**; set **`postgres_apps_bootstrap_use_lb_vip: false`** to use only the first DB node’s **`:5000`**.)
-20. `20-cloudflared.yml` - Cloudflare Tunnel on **Proxmox** (GitLab, registry, Sonar, Proxmox UI) + in-cluster Argo CD connector
+20. `20-cloudflared.yml` - Cloudflare Tunnel on **Proxmox**: ordered route list **`cloudflared_ingress`** + `/etc/hosts` entries in **`group_vars/proxmox.yml`** (mirrors the live tunnel; dry-run with `--check --diff` first)
+21. `23-nfs-server.yml` - NFS export **`/srv/nfs/k8s`** on the **Proxmox** host for the `nfs-client` StorageClass (run before `08-storage.yml`)
 
 ## Prerequisites
 
@@ -103,7 +104,9 @@ ansible-galaxy collection install community.general community.docker community.p
 
 | Area | Notes |
 |------|--------|
-| **k8s** | Join uses a token from the master in the same playbook when possible; **`k8s_apiserver_advertise_address`** + UFW **6443** on the control plane. **Flannel CNI** (`k8s_install_flannel_cni`) so nodes become **Ready** (required for workload scheduling). |
+| **k8s** | Join uses a token from the master in the same playbook when possible; **`k8s_apiserver_advertise_address`** + UFW **6443** on the control plane. **Flannel CNI** (`k8s_install_flannel_cni`) so nodes become **Ready** (required for workload scheduling). Packages pinned to **`k8s_package_version`** and held; **`nfs-common`** installed on every node. **Add one worker** to a live cluster with `--limit <worker>` + `-e k8s_join_token=… k8s_ca_cert_hash=…` (see [../DEPLOYMENT_CHECKLIST.md](../DEPLOYMENT_CHECKLIST.md) Step 4) so the master play (kubelet restart, Flannel `latest`) does not run. |
+| **cloudflared** | Config is rendered from **`cloudflared_ingress`** (order matters, catch-all appended). New hostname: add the entry, `cloudflared tunnel route dns <tunnel-id> <host>` once on PVE, then `20-cloudflared.yml --limit server --check --diff` — only your lines may change — and apply (restarts cloudflared for a few seconds). |
+| **observability / k8s_monitoring** | Pinned images/chart; config changes restart only the affected container; Grafana admin password generated on the VM. Tempo stays on **2.10.x** (3.x config differs). |
 | **ingress / app_deployments / keycloak** | Helm **`--timeout`** (ingress/Argo CD default **45m**, Keycloak **30m**); roles clear **pending-** Helm releases when configured. Optional: **`ingress_helm_extra_args`** to disable ingress admission webhooks in constrained labs. |
 | **vault_k8s** | HashiCorp GPG key via **`curl`** + `gpg --dearmor` (avoids broken Python urllib3/`get_url` on some hosts); **`vault_hashicorp_gpg_url`** overridable. |
 | **security_hardening** | **`auditd`** is skipped for LXC/OpenVZ guests and omitted on **`databases`** (see `group_vars/databases.yml`). |
@@ -126,13 +129,13 @@ Ansible behavior is driven by **variables**. The usual layers are:
 | File (under `group_vars/`) | What it configures |
 |----------------------------|-------------------|
 | **`all.yml`** | `ansible_user`, `timezone`, Docker on/off globally, `k8s_region`. |
-| **`k8s.yml`** | Pod CIDR, kubeadm token TTL, **`k8s_master_host`** / **`k8s_apiserver_advertise_address`** (from `k8s-master` inventory IP). |
+| **`k8s.yml`** | Pod CIDR, kubeadm token TTL, **`k8s_master_host`** / **`k8s_apiserver_advertise_address`** (from `k8s-master` inventory IP).; **`k8s_package_version`** (exact, held kubelet/kubeadm/kubectl — keep equal to the control plane). |
 | **`ingress.yml`** | Ingress chart namespace; Helm timeouts / extra args. |
 | **`storage.yml`** | NFS server and export path for the **StorageClass** (`storage_nfs_server`, `storage_nfs_path`, `storage_class_name`). |
 | **`vault_k8s.yml`** | **`vault_address`**, Vault K8s auth path/role/namespace (Vault HTTP API must be reachable from `k8s-master`). |
-| **`observability.yml`** | Prometheus, Grafana, Vault **container images** and **host ports** (Docker on `observability`). |
-| **`ci_cd.yml`** | GitLab/Sonar images and data dirs; **`gitlab_external_url`** / **`sonarqube_server_base_url`** (`*.alienworkspace.dev`). Tunnel vars live in **`group_vars/proxmox.yml`**. |
-| **`proxmox.yml`** | Cloudflare Tunnel on bare-metal PVE (**`cloudflared_*`**, **`20-cloudflared.yml`**); origins → ci-cd LAN + `https://127.0.0.1:8006`. |
+| **`observability.yml`** | Extra LAN scrape jobs (**Patroni** `:8008/metrics`) and grafana.com dashboards; images, ports, retention in **`roles/observability/defaults`**. Cluster side: **`roles/k8s_monitoring/defaults`**. |
+| **`ci_cd.yml`** | GitLab images and data dirs; **`run_sonarqube: false`** (SonarQube moved to 192.168.1.64); **`gitlab_external_url`** / **`sonarqube_server_base_url`** (`*.alienworkspace.dev`). Tunnel vars live in **`group_vars/proxmox.yml`**. |
+| **`proxmox.yml`** | Cloudflare Tunnel on bare-metal PVE: **`cloudflared_tunnel_id`** (live tunnel `152acb64…`), **`cloudflared_ingress`** (ordered `{hostname, service, origin_request}` list → `/etc/cloudflared/config.yml`), **`cloudflared_hosts_entries`** (`/etc/hosts` lines for `*.lab.local` / `*.zhenus.local` origins). |
 | **`databases.yml`** | Postgres version; Patroni/etcd/HAProxy; `security_hardening_packages_audit: []` for LXCs. |
 | **`localstack.yml`** | LocalStack image, **`localstack_edge_port`** (default **4566**), data dir; **`security_open_ports`** includes SSH + edge port; **`security_ufw_allow_forward_for_docker`** for published port access. |
 | **`dns.yml`** | **`dns_domain`**, static records for GitLab/Grafana/API/registry (edit IPs to match inventory). |
@@ -156,7 +159,7 @@ Run checks from a machine that can **SSH** to the VMs (your workstation) and, wh
 | **`01-setup.yml`** | Base OS + Docker | `ansible all -m ping`; on a host with Docker: `docker run --rm hello-world`. |
 | **`02-k8s.yml`** | Kubernetes | On `k8s-master`: `sudo kubectl --kubeconfig /etc/kubernetes/admin.conf get nodes -o wide` (expect **Ready**). |
 | **`03-ci-cd.yml`** | GitLab / SonarQube | **`https://gitlab.alienworkspace.dev`**, **`https://sonar.alienworkspace.dev`** (Cloudflare Tunnel after **`20-cloudflared.yml`**). LAN: **`http://<ci-cd>`** / **`:9000`**. |
-| **`04-observability.yml`** | Prometheus / Grafana / Vault (Docker) | **`http://<observability>:9090`** (Prometheus), **`http://<observability>:3000`** (Grafana), **`http://<observability>:8200`** (Vault UI if enabled in image). |
+| **`04-observability.yml`** | Grafana / Prometheus / Loki / Tempo (VM) + Alloy (cluster) | **`https://grafana.alienworkspace.dev`** (admin password: `sudo cat /opt/observability/secrets/grafana-admin-password` on the VM); `kubectl -n monitoring get pods`; on the VM `cd /opt/observability && sudo docker compose ps`. Details: [../OBSERVABILITY.md](../OBSERVABILITY.md). |
 | **`05-databases.yml`** | PostgreSQL HA | Any DB node: `PGPASSWORD=… psql -h 127.0.0.1 -p 5000 -U postgres -c 'select 1'` (HAProxy → current primary); `sudo -u postgres /opt/patroni/venv/bin/patronictl -c /etc/patroni/patroni.yml list`. |
 | **`06-localstack.yml`** | LocalStack | Role sets **`ACTIVATE_PRO=0`** for the unified image (no token); optional **`localstack_auth_token`** in **`group_vars`** / Vault. After changing env, recreate the container (`docker rm -f localstack`) and re-run. `curl http://<localstack>:4566/_localstack/health`. AWS CLI: `aws --endpoint-url=http://<localstack>:4566 s3 ls`. |
 | **`07-ingress.yml`** | ingress-nginx | `kubectl -n ingress-nginx get pods`; no external URL until you add an **Ingress** resource. |
@@ -173,6 +176,7 @@ Run checks from a machine that can **SSH** to the VMs (your workstation) and, wh
 | **`18-loadbalancer.yml`** | DB front HAProxy | After **`05-databases.yml`** and **`terraform apply`** (module **`lb`**): `psql -h <lb_ip> -p 5000 …` (Terraform **`lb_ip`**); **`group_vars/loadbalancer.yml`** for **`lb_ufw_client_cidr`**. |
 | **`19-app-postgres-bootstrap.yml`** | App DB bootstrap | Creates DBs/users/extensions on Patroni (Keycloak, GitLab, Sonar, Grafana); default connect **lb_ip:5000**. Then **`03-ci-cd.yml`**, **`04-observability.yml`**, **`17-keycloak.yml`**. **`apps_postgres_via_lb`** in **`group_vars/all.yml`**. |
 | **`20-cloudflared.yml`** | Cloudflare Tunnel | On **Proxmox**: set **`cloudflared_tunnel_id`** in **`group_vars/proxmox.yml`**; credentials at **`~/.cloudflared/<id>.json`**. Public: GitLab, registry, Sonar, **`server.alienworkspace.dev`** (PVE :8006), Argo CD (in-cluster). |
+| **`23-nfs-server.yml`** | NFS on Proxmox | `showmount -e 192.168.1.108`; after `08-storage.yml` a PVC with `storageClassName: nfs-client` binds. |
 
 **Idempotent re-runs:** Most playbooks are safe to run again; Kubernetes and Helm roles upgrade or no-op. For Helm, if a release is stuck, see the **ingress** / **app_deployments** role notes (pending release cleanup, timeouts).
 
@@ -202,11 +206,9 @@ Use this before **`05-databases.yml`** on a new lab or after changing networks:
 
 With **`apps_postgres_via_lb: true`** (**`group_vars/all.yml`**), apps use **Patroni through the DB load balancer** (**`lb_ip`:`postgres_apps_lb_port`**, default **5000**): **Keycloak**, **GitLab** Omnibus, **SonarQube** JDBC, **Grafana** (**`GF_DATABASE_*`**). The outer HAProxy round-robins to **db1–db3**; each node’s **Patroni HAProxy** on **5000** only forwards to the **current primary** (HTTP **`/primary`** health check), so writes are not sent to replicas. **Dependency order:** **`05-databases.yml`** → **`18-loadbalancer.yml`** → **`19-app-postgres-bootstrap.yml`** → app plays (**`03-ci-cd.yml`**, **`04-observability.yml`**, **`17-keycloak.yml`**). Terraform inventory injects **`lb_ip`**; with static **`inventory.ini`**, set **`lb_ip`** to the **db-lb** VIP. Set **`gitlab_external_db_use_single_patroni_haproxy: true`** in **`group_vars/ci_cd.yml`** only if you want GitLab to bypass the VIP and use the first **`databases`** host **:5000** directly.
 
-**Not PostgreSQL:** **Prometheus** stores metrics in its **TSDB** under **`/srv/prometheus/data`** (bind-mounted). **Grafana** still uses **`/srv/grafana/data`** on disk for plugins and local files; SQL metadata lives in Patroni when external PostgreSQL is enabled. **LocalStack** persists **`localstack_data_dir`** (default **`/srv/localstack`**). **Vault** in **`vault_dev_mode`** is **in-memory** (lab); durable Vault needs a proper storage backend and configuration beyond this role.
+**Not PostgreSQL:** the observability VM keeps **Prometheus**, **Loki**, **Tempo** and **Grafana** data in Docker volumes (`observability_*-data`); Grafana uses its own SQLite DB there (no Patroni dependency). **LocalStack** persists **`localstack_data_dir`** (default **`/srv/localstack`**) when enabled.
 
-**Kubernetes logging (`15-logging.yml`):** the bundled **Loki** chart uses default persistence settings; for production, add PVC/object-store values as needed.
-
-If observability containers were created **before** bind-mounts were added, remove them once (**`docker rm -f prometheus grafana`**) and re-run **`04-observability.yml`** so new mounts apply.
+**Kubernetes logging:** **`15-logging.yml`** (loki-stack + promtail in namespace `logging`) is **superseded** by **`04-observability.yml`** (Alloy → Loki on the observability VM) and can be retired.
 
 **GitLab Postgres (choose one):** Set **`gitlab_use_external_postgresql`** in **`group_vars/ci_cd.yml`**. **`true`** (role default follows **`apps_postgres_via_lb`**) uses Patroni via **`lb_ip:5000`** and **`19-app-postgres-bootstrap.yml`**. **`false`** uses **Omnibus bundled PostgreSQL** inside the container; data persists on the host under **`gitlab_data_dir/data/postgresql`** (e.g. **`/srv/gitlab/data/postgresql`**). Volume mounts are unchanged: **`gitlab_data_dir`** subdirs **`config`**, **`logs`**, **`data`** → **`/etc/gitlab`**, **`/var/log/gitlab`**, **`/var/opt/gitlab`**.
 
@@ -367,8 +369,8 @@ Use this for a **fresh lab** when **`apps_postgres_via_lb: true`** (default patt
 |-------|----------------------|-----|
 | **Base** | **`01-setup.yml`** → **`02-k8s.yml`** | Docker/base OS; Kubernetes cluster. |
 | **Database tier** | **`05-databases.yml`** → **`18-loadbalancer.yml`** → **`19-app-postgres-bootstrap.yml`** | Patroni on db1–db3; HAProxy on **db-lb**; create app DBs/users **before** GitLab/Sonar/Grafana/Keycloak JDBC. **`18`** requires Terraform **`module.lb`**. |
-| **Docker apps** | **`03-ci-cd.yml`** → **`06-localstack.yml`** | GitLab/Sonar on CI-CD; skip **`04-observability.yml`** (obs is GitOps/in-cluster). |
-| **Kubernetes add-ons** | **`07-ingress.yml`** → **`08-storage.yml`** | Ingress controller; **StorageClass** (set **`group_vars/storage.yml`** first). |
+| **Docker apps** | **`03-ci-cd.yml`** → **`04-observability.yml`** | GitLab on CI-CD; observability VM stack + in-cluster Alloy (needs **`02`**). LocalStack (**`06`**) only if `create_localstack_vm`. |
+| **Kubernetes add-ons** | **`23-nfs-server.yml`** → **`07-ingress.yml`** → **`08-storage.yml`** | Ingress controller; **StorageClass** (set **`group_vars/storage.yml`** first). |
 | **Registry & identity** | **`16-registry-config.yml`** → **`17-keycloak.yml`** | Registry needs GitLab from **`03`**; Keycloak needs **ingress + storage** if you use Ingress/PVCs. |
 | **Platform** | **`09-vault-k8s.yml`** → **`14-dns.yml`** → **`15-logging.yml`** | Vault ↔ K8s; DNS; Loki/Promtail. |
 | **Ops** | **`10-backups.yml`** → **`11-security-hardening.yml`** | Backups; **harden last** after SSH access is verified. |
@@ -389,7 +391,7 @@ for p in \
   playbooks/19-app-postgres-bootstrap.yml \
   playbooks/03-ci-cd.yml \
   playbooks/04-observability.yml \
-  playbooks/06-localstack.yml \
+  playbooks/23-nfs-server.yml \
   playbooks/07-ingress.yml \
   playbooks/08-storage.yml \
   playbooks/16-registry-config.yml \
@@ -400,7 +402,8 @@ for p in \
   playbooks/10-backups.yml \
   playbooks/11-security-hardening.yml \
   playbooks/13-app-deployments.yml \
-  playbooks/12-openstack-integration.yml
+  playbooks/12-openstack-integration.yml \
+  playbooks/20-cloudflared.yml
 do
   ansible-playbook $INV "$p" || exit 1
 done

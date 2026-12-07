@@ -27,12 +27,16 @@ Single guide for **pre-flight checks** and **first-time execution** from your wo
 - [ ] **Networking:** default is single LAN — `use_az_bridges = false`, `vmbr0`, gateway `192.168.1.254` (see [Quick single-LAN example](#quick-single-lan-example-vmbr0--1921681024) below)
 - [ ] **Node IPs** `.80–.87` on `192.168.1.0/24` (defaults in `variables.tf`)
 - [ ] `terraform init` succeeds
+- [ ] **Where Terraform runs:** the live **state is on the Proxmox host** (`/root/terraform`). Sync the repo code there and run from there — [terraform/RUN_ON_PROXMOX_HOST.md](terraform/RUN_ON_PROXMOX_HOST.md)
+- [ ] **`terraform plan` shows no changes** for existing guests before you add anything (code mirrors live sizes; see [terraform/README.md § Live-aligned state](terraform/README.md#live-aligned-state-and-drift-policy))
+- [ ] **New VMs:** cloud-init template **`ubuntu-2404-32g`** (VMID 9001) exists and **`cloudinit_ssh_keys`** is set in `terraform.tfvars`
 
 ### 2. Ansible
 
 - [ ] **Inventory:** static `ansible/inventory.ini` **or** dynamic `ansible/inventory/terraform_inventory.py` / `python/dynamic_inventry.py`
 - [ ] **Collections:** `ansible-galaxy collection install community.docker community.postgresql`
-- [ ] **K8s join:** plan two-phase `02-k8s.yml` (master first → set `k8s_join_token` / `k8s_ca_cert_hash` in `group_vars/k8s.yml` → workers)
+- [ ] **K8s join:** a full `02-k8s.yml` run creates the join token on the master and joins workers in the same run. To add **one** worker to a live cluster, limit to it and pass a fresh token (Step 4 → *Add a worker*)
+- [ ] **K8s version pin:** `k8s_package_version` in `group_vars/k8s.yml` matches the control plane (`kubectl get nodes`)
 
 ### 3. Optional tooling
 
@@ -45,13 +49,34 @@ Single guide for **pre-flight checks** and **first-time execution** from your wo
 - [ ] Run **`07-ingress.yml`** before **`13-app-deployments.yml`** (UI: **`https://argocd.alienworkspace.dev`** via Cloudflare Tunnel)
 - [ ] Configure **`cloudflared_tunnel_id`** in **`group_vars/proxmox.yml`**; ensure inventory has **`[proxmox]`** (`server` / `192.168.1.108`); run **`20-cloudflared.yml`** after apps are up
 - [ ] DNS route **`server.alienworkspace.dev`** to the same tunnel (`cloudflared tunnel route dns …`)
-- [ ] Default **`group_vars/ci_cd.yml`**: GitLab bundled PG + Sonar embedded DB (`apps_postgres_via_lb: false` for those apps)
+- [ ] Default **`group_vars/ci_cd.yml`**: GitLab bundled PG (`apps_postgres_via_lb: false` for it); **`run_sonarqube: false`** — SonarQube runs on 192.168.1.64
+- [ ] Tunnel routes are data: **`cloudflared_ingress`** in `group_vars/proxmox.yml` mirrors the live config — dry-run `20-cloudflared.yml --check --diff` before applying
+
+### 5. Observability & backups
+
+- [ ] **`create_observability_vm = true`** (VM exists) and host **`observability-vm`** in `[observability]` of `inventory.ini` — [OBSERVABILITY.md](OBSERVABILITY.md)
+- [ ] **PBS** datastore `usb-backup` mounted and job `nightly-pbs-usb` enabled — [BACKUP_AND_RESTORE.md](BACKUP_AND_RESTORE.md)
 
 ---
 
 ## Part B — Step-by-step execution
 
 ### Step 1: Terraform
+
+**Existing lab (normal case)** — state lives on the Proxmox host:
+
+```bash
+# From the repo root on your workstation: sync code (never overwrite state/tfvars)
+rsync -a --delete --exclude .terraform --exclude '*.tfstate*' --exclude terraform.tfvars \
+  --exclude env.local --exclude '*.log' --exclude .terraform.lock.hcl --exclude .gitignore \
+  -e "ssh -i ~/.ssh/id_ed25519_enumahin -o IdentitiesOnly=yes" terraform/ root@192.168.1.108:/root/terraform/
+ssh -i ~/.ssh/id_ed25519_enumahin -o IdentitiesOnly=yes root@192.168.1.108
+cd /root/terraform && terraform init && terraform plan     # expect: no changes to existing guests
+terraform plan -target='module.instance.proxmox_vm_qemu.<new>[0]' -out=new.tfplan && terraform apply new.tfplan
+terraform output
+```
+
+**Brand-new lab:**
 
 ```bash
 cd terraform
@@ -92,7 +117,8 @@ ansible-galaxy collection install community.docker community.postgresql
 |-------|-----------|
 | Base | `01-setup.yml` → `02-k8s.yml` |
 | Database | `05-databases.yml` → `18-loadbalancer.yml` → `19-app-postgres-bootstrap.yml` (skip `18`/`19` if `apps_postgres_via_lb: false`) |
-| Docker apps | `03-ci-cd.yml` → `04-observability.yml` |
+| Host services | `23-nfs-server.yml` (before `08-storage.yml`) → `20-cloudflared.yml` |
+| Docker apps | `03-ci-cd.yml` → `04-observability.yml` (VM stack **and** in-cluster Alloy; needs `02-k8s.yml`) |
 | K8s platform | `07-ingress.yml` → `08-storage.yml` → `13-app-deployments.yml` |
 
 **Kubernetes two-phase:**
@@ -125,7 +151,18 @@ ansible-playbook $INV playbooks/20-cloudflared.yml
 
 Full loop (Keycloak, Vault, backups, hardening, …): **[ansible/README.md § Safest run order](ansible/README.md#safest-run-order)**.
 
-**Public URLs (Cloudflare):** `https://gitlab.alienworkspace.dev`, `https://sonar.alienworkspace.dev`, `https://argocd.alienworkspace.dev`, `https://server.alienworkspace.dev` (Proxmox UI), registry `https://gitlab-registry.alienworkspace.dev`
+**Add a worker to the running cluster** (touches only the new node; the master and existing workers are not re-run):
+
+```bash
+# Token from the master (1 h TTL)
+JOIN=$(ssh root@192.168.1.108 'ssh devops@192.168.1.80 "sudo kubeadm token create --kubeconfig /etc/kubernetes/admin.conf --ttl 1h --print-join-command"')
+TOKEN=$(echo "$JOIN" | sed -E 's/.*--token ([^ ]+).*/\1/'); HASH=$(echo "$JOIN" | sed -E 's/.*sha256:([0-9a-f]+).*/\1/')
+ansible-playbook -i inventory.ini playbooks/02-k8s.yml --limit k8s-worker2 \
+  --private-key ~/.ssh/id_ed25519_enumahin -e "k8s_join_token=$TOKEN k8s_ca_cert_hash=$HASH"
+kubectl label node k8s-worker2 topology.kubernetes.io/zone=az2 topology.kubernetes.io/region=lab --overwrite
+```
+
+**Public URLs (Cloudflare):** `https://gitlab.alienworkspace.dev`, `https://sonar.alienworkspace.dev` (→ 192.168.1.64:9000), `https://argocd.alienworkspace.dev`, `https://grafana.alienworkspace.dev`, `https://server.alienworkspace.dev` (Proxmox UI), registry `https://gitlab-registry.alienworkspace.dev`, plus the app hostnames listed in `cloudflared_ingress`
 
 ### Step 5: Optional — Python / Go
 
@@ -142,6 +179,11 @@ go build -o lab ./go/cmd/main.go
 1. Edit `gitops/cluster/argocd/application-root.yaml` → your Git **`repoURL`**
 2. See [gitops/README.md](gitops/README.md)
 
+### Step 7: Observability and backups
+
+1. `ansible-playbook -i inventory.ini playbooks/04-observability.yml` → Grafana at `https://grafana.alienworkspace.dev` (route in `group_vars/proxmox.yml`, then `20-cloudflared.yml`). Admin password: [OBSERVABILITY.md §2](OBSERVABILITY.md#2-access).
+2. Confirm nightly backups (PBS, set up by hand — [BACKUP_AND_RESTORE.md §6](BACKUP_AND_RESTORE.md#6-rebuilding-the-setup-operators)): `pvesm list pbs-usb`, `systemctl list-timers pbs-host-backup.timer`.
+
 ---
 
 ## Quick single-LAN example (vmbr0 / 192.168.1.0/24)
@@ -153,22 +195,30 @@ use_multi_az              = true
 use_az_bridges            = false
 bridge                    = "vmbr0"
 gateway                   = "192.168.1.254"
-k8s_worker_count          = 1
-create_observability_vm   = false
+k8s_worker_count          = 2
+create_observability_vm   = true
+create_dhis2_vm           = true
+create_ci_db              = true
+create_localstack_vm      = false
 k8s_master_ip             = "192.168.1.80/24"
 k8s_worker1_ip            = "192.168.1.81/24"
-localstack_ip             = "192.168.1.82/24"
+k8s_worker2_ip            = "192.168.1.90/24"
+obs_ip                    = "192.168.1.91/24"
+dhis2_ip                  = "192.168.1.92/24"
+ci_db_ip                  = "192.168.1.89/24"
 ci_cd_ip                  = "192.168.1.83/24"
 lb_ip                     = "192.168.1.84/24"
 db1_ip                    = "192.168.1.85/24"
 db2_ip                    = "192.168.1.86/24"
 db3_ip                    = "192.168.1.87/24"
-k8s_master_ram            = 7168
-k8s_worker_ram            = 5120
+k8s_master_ram            = 4096
+k8s_worker_ram            = 9216    # worker1
+k8s_worker2_ram           = 12288
 ci_cd_ram                 = 12288
+ci_cd_cores               = 4
 ```
 
-Mirror the same IPs (no `/24`) in `ansible/inventory.ini`. Skip `04-observability.yml` (obs is in-cluster via GitOps).
+These are the variable defaults already (they mirror the live host). Mirror the same IPs (no `/24`) in `ansible/inventory.ini`.
 
 ---
 

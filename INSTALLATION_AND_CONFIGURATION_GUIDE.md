@@ -10,6 +10,8 @@ This document explains **what** gets installed and **how** it is configured acro
 - [terraform/README.md](terraform/README.md) — module layout and Terraform contracts.
 - [ansible/README.md](ansible/README.md) — playbook order, inventory, commands.
 - [gitops/README.md](gitops/README.md) — Argo CD after **`13-app-deployments.yml`**.
+- [OBSERVABILITY.md](OBSERVABILITY.md) — Grafana/Prometheus/Loki/Tempo usage, instrumenting services, operating the stack.
+- [BACKUP_AND_RESTORE.md](BACKUP_AND_RESTORE.md) — Proxmox Backup Server (set up by hand on the host, not via Ansible).
 
 ---
 
@@ -17,7 +19,7 @@ This document explains **what** gets installed and **how** it is configured acro
 
 | Layer | Tool | Responsibility |
 |--------|------|----------------|
-| **Infrastructure** | **Terraform** (`terraform/`) | Creates Proxmox **VMs** (Kubernetes, CI/CD, observability, LocalStack) and **LXCs** (PostgreSQL nodes `db1`–`db3`), networking inputs, outputs IPs for Ansible. |
+| **Infrastructure** | **Terraform** (`terraform/`, run **on the Proxmox host** where the state lives) | Creates Proxmox **VMs** (k8s-master/worker1/worker2, ci-cd, observability, dhis2; LocalStack optional) and **LXCs** (PostgreSQL `db1`–`db3`, `db-lb`, `ci-db`), outputs IPs for Ansible. New VMs clone the cloud-init template **`ubuntu-2404-32g`**. |
 | **Configuration** | **Ansible** (`ansible/`) | **SSH** into each host as `ansible_user` (default **`devops`**), installs packages, Docker where needed, Kubernetes, databases, monitoring, backups, hardening, etc. |
 
 Nothing in Ansible creates VMs; nothing in Terraform installs `kubeadm` or PostgreSQL replication. **Order:** Terraform apply → Ansible playbooks.
@@ -36,7 +38,7 @@ proxmox-private-cloud/
 │   │   ├── terraform_inventory.py   # Dynamic inventory from `terraform output -json`
 │   │   └── group_vars → symlink to ../group_vars   # REQUIRED for dynamic inventory + group_vars
 │   ├── group_vars/            # Variables per group / global (all.yml, k8s.yml, …)
-│   ├── playbooks/             # 01–16 ordered entry points
+│   ├── playbooks/             # 01–23 entry points (see §7 for order)
 │   └── roles/                 # One role per major concern (see §6)
 ├── DEPLOYMENT_CHECKLIST.md  # Pre-flight + step-by-step deploy
 └── gitops/                    # Argo CD app manifests (after cluster + Argo CD exist)
@@ -48,8 +50,10 @@ proxmox-private-cloud/
 
 Terraform composes **VPC/subnet** logic, **database LXCs**, and **workload VMs**. Typical outputs consumed by Ansible include:
 
-- `k8s_master_ip`, `k8s_worker_ips`, `ci_cd_ip`, `observability_ip`, `localstack_ip`
+- `k8s_master_ip`, `k8s_worker_ips`, `ci_cd_ip`, `observability_ip`, `dhis2_ip`, `ci_db_ip`, `localstack_ip` (empty unless `create_localstack_vm`)
 - `db_lxc_by_az` / DB hostnames and **`postgres_primary_ip`** (used by PostgreSQL replication vars)
+
+The code **mirrors the live guests** (sizes, per-node disks, serial consoles, hand-added bind mounts ignored); `terraform plan` on the host must show **no changes** for existing guests. Resize running VMs by hand (`qm set` + controlled reboot), then update the variables — the provider reboots VMs itself when it applies RAM/CPU changes. `nexus-server` (CT 109) is deliberately **not** managed (import would replace it).
 
 **You must** run `terraform init` / `apply` (or have state with outputs) before using **`ansible/inventory/terraform_inventory.py`**. If outputs are empty, Ansible sees no hosts.
 
@@ -71,10 +75,12 @@ Details: [terraform/README.md](terraform/README.md).
 | File | Purpose |
 |------|---------|
 | `ansible/group_vars/all.yml` | `ansible_user`, timezone, default Docker-on, `k8s_region`, supplementary groups for `devops`. |
-| `ansible/group_vars/k8s.yml` | **`common_install_docker: false`** on K8s nodes (kubelet uses **containerd**, not Docker). Pod CIDR, kubeadm token TTL. |
+| `ansible/group_vars/k8s.yml` | **`common_install_docker: false`** on K8s nodes (kubelet uses **containerd**, not Docker). Pod CIDR, kubeadm token TTL, **`k8s_package_version`** (exact kubelet/kubeadm/kubectl, held — must not exceed the API server). |
 | `ansible/group_vars/databases.yml` | PostgreSQL version, **primary host/IP**, replication CIDR, `listen_addresses`, UFW for 5432, etc. |
-| `ansible/group_vars/ci_cd.yml` | GitLab/SonarQube images, ports (**GitLab SSH host port ≠ 22**, default **2222**), data dir. |
-| `ansible/group_vars/observability.yml` | Prometheus/Grafana/**Vault** image (`hashicorp/vault`), ports. |
+| `ansible/group_vars/ci_cd.yml` | GitLab images, ports (**GitLab SSH host port ≠ 22**, default **2222**), data dir. **`run_sonarqube: false`** (SonarQube moved to 192.168.1.64; data kept in `/srv/sonarqube`). |
+| `ansible/group_vars/observability.yml` | Extra LAN scrape jobs (**Patroni** `:8008/metrics`) and the grafana.com dashboards to provision. Images/retention in **`roles/observability/defaults`**. |
+| `ansible/group_vars/proxmox.yml` | Cloudflare tunnel on the Proxmox host: **`cloudflared_tunnel_id`**, **`cloudflared_ingress`** (ordered route list mirroring the live config), **`cloudflared_hosts_entries`** (`/etc/hosts` names the routes use). |
+| `ansible/group_vars/nfs_server.yml` | NFS export on the Proxmox host (`/srv/nfs/k8s` → `192.168.1.0/24`) for **`08-storage.yml`**. |
 | `ansible/group_vars/storage.yml` | **NFS server + path** for the Kubernetes storage class (required before `08-storage.yml`). |
 | Others | `dns.yml`, `backups.yml`, `registry_config.yml`, `openstack_integration.yml`, `vault_k8s.yml`, … — review before first run. |
 
@@ -101,9 +107,9 @@ Below, **“installs”** means package or container images; **“configures”*
 | Role | Installs / configures |
 |------|------------------------|
 | **common** | Same as 01 (on workers/master: no Docker). |
-| **k8s** | Prereqs (`apt-transport-https`, `curl`, `gnupg`, …); **`/etc/apt/keyrings`**, Kubernetes **apt repo** (pkgs.k8s.io, version list in role defaults); **`curl`** fetches `Release.key`, **`gpg --batch --no-tty --dearmor`** writes keyring (avoids TTY / Python `get_url` issues); **`kubelet`, `kubeadm`, `kubectl`**; **containerd** tuned for **systemd cgroup**; **sysctls** for bridge/forwarding; **master:** `kubeadm init` (if no `admin.conf`); **workers:** `kubeadm join` (needs token/hash vars from your process); **master:** optional **topology labels** (`topology.kubernetes.io/zone`). |
+| **k8s** | Prereqs (`apt-transport-https`, `curl`, `gnupg`, …); **`/etc/apt/keyrings`**, Kubernetes **apt repo** (pkgs.k8s.io, version list in role defaults); **`curl`** fetches `Release.key`, **`gpg --batch --no-tty --dearmor`** writes keyring (avoids TTY / Python `get_url` issues); **`kubelet`, `kubeadm`, `kubectl`** — pinned to **`k8s_package_version`** and **`apt-mark hold`** when set; **`k8s_node_extra_packages`** (default **`nfs-common`** for NFS PVs); **containerd** tuned for **systemd cgroup**; **sysctls** for bridge/forwarding; **master:** `kubeadm init` (if no `admin.conf`), publishes a join line for the worker play; **workers:** `kubeadm join` (join line from the master in the same run, else **`k8s_join_token`** / **`k8s_ca_cert_hash`**); **master:** **topology labels** (`topology.kubernetes.io/zone`). |
 
-**You need:** SSH to all nodes; workers need valid **`k8s_join_token`** and **`k8s_ca_cert_hash`** (often from a prior master run or manual `kubeadm token`).
+**You need:** SSH to all nodes. A full run joins workers automatically. To add **one** worker to a live cluster without touching the master (the master play restarts kubelet and re-applies Flannel from `latest`), run with **`--limit <worker>`** and pass a fresh token via `-e k8s_join_token=… k8s_ca_cert_hash=…`, then label its zone by hand ([DEPLOYMENT_CHECKLIST.md](DEPLOYMENT_CHECKLIST.md), Step 4).
 
 ---
 
@@ -112,7 +118,7 @@ Below, **“installs”** means package or container images; **“configures”*
 | Role | Installs / configures |
 |------|------------------------|
 | **common** | Docker + user groups (see 01). |
-| **cicd** | Directories under **`gitlab_data_dir`**; **`docker_socket_ready`**; **`docker_container`** **GitLab CE** (ports 80/443, **SSH mapped to host `gitlab_ssh_port`**, default **2222** — avoids conflict with host **sshd:22**); **`GITLAB_OMNIBUS_CONFIG`** sets advertised SSH port; **SonarQube** container with bind mounts under **`sonarqube_data_dir`** (default **`/srv/sonarqube`**: data, logs, extensions). |
+| **cicd** | Directories under **`gitlab_data_dir`**; **`docker_socket_ready`**; **`docker_container`** **GitLab CE** (ports 80/443, **SSH mapped to host `gitlab_ssh_port`**, default **2222** — avoids conflict with host **sshd:22**); **`GITLAB_OMNIBUS_CONFIG`** sets advertised SSH port; **SonarQube** container with bind mounts under **`sonarqube_data_dir`** only when **`run_sonarqube: true`** — currently **false** (SonarQube runs on 192.168.1.64). |
 
 ---
 
@@ -121,7 +127,15 @@ Below, **“installs”** means package or container images; **“configures”*
 | Role | Installs / configures |
 |------|------------------------|
 | **common** | Docker (unless overridden). |
-| **observability** | **`docker_socket_ready`**; containers: **Prometheus**, **Grafana**, **`hashicorp/vault`** (not `library/vault`); **Trivy** install script. |
+| **observability** | **`docker-compose-v2`**; **`/opt/observability`** with a Compose project **`observability`**: **Grafana 13**, **Prometheus 3** (remote-write + OTLP receiver, 15d/12GB), **Loki 3** (TSDB v13, 7d), **Tempo 2.10** (OTLP 4317/4318, metrics-generator → Prometheus, 3d), **node-exporter**; provisioned data sources (Prometheus/Loki/Tempo cross-linked) and grafana.com dashboards; Grafana admin password **generated on the VM** (`/opt/observability/secrets/`); restarts only services whose config changed; waits for all health endpoints. |
+
+**Second play — hosts: `k8s_master`**
+
+| Role | Installs / configures |
+|------|------------------------|
+| **k8s_monitoring** | Helm: **`prometheus-operator-crds`** (CRDs only) and **`grafana/k8s-monitoring`** (pinned) in namespace **`monitoring`** with values from **`templates/values.yaml.j2`**: Alloy collectors (`alloy-metrics`, `alloy-logs`, `alloy-receiver` OTLP 4317/4318, `alloy-singleton`), kube-state-metrics, node-exporter; destinations = the observability VM (Prometheus remote-write, Loki push, Tempo OTLP gRPC). |
+
+**Requires:** observability VM from Terraform (`create_observability_vm`), host in **`[observability]`**, a working cluster. Public URL via **`20-cloudflared.yml`**. Usage and instrumentation: [OBSERVABILITY.md](OBSERVABILITY.md).
 
 ---
 
@@ -269,14 +283,38 @@ Toggle pieces with **`backup_*_enabled`** in `group_vars/backups.yml`.
 
 ---
 
+### `20-cloudflared.yml` — **hosts: `ci_cd`, `proxmox`, `k8s_master`**
+
+| Role | Installs / configures |
+|------|------------------------|
+| **common** | Base packages on the Proxmox host (`hosts: proxmox`). |
+| **cloudflared** | Tunnel credentials check (`/root/.cloudflared/<id>.json`; tracked with a **`cloudflared_cred_present`** fact); **`cloudflared`** package; **`/etc/hosts`** lines from **`cloudflared_hosts_entries`**; **`/etc/cloudflared/config.yml`** rendered from the ordered **`cloudflared_ingress`** list (+ `http_status:404` catch-all), validated with `cloudflared tunnel ingress validate`; restart only when the config changes. The `k8s_master` play (in-cluster connector) is skipped while **`cloudflared_argocd_use_k8s_connector: false`**. |
+
+**Add a public hostname:** append `{hostname, service, origin_request}` to **`cloudflared_ingress`**, run `cloudflared tunnel route dns <tunnel-id> <hostname>` once on the host, dry-run **`--check --diff --limit server`** (only your lines should change), then apply. The play also runs **`common`** (apt update) on the host.
+
+---
+
+### `23-nfs-server.yml` — **hosts: `proxmox`**
+
+| Role | Installs / configures |
+|------|------------------------|
+| **common**, **nfs_server** | **`nfs-kernel-server`**; export **`/srv/nfs/k8s`** to **`192.168.1.0/24`** (`rw,sync,no_subtree_check,no_root_squash`); `exportfs -ra` on change. |
+
+**Then** set **`storage_nfs_server: 192.168.1.108`** (`group_vars/storage.yml`) and run **`08-storage.yml`** (nfs-subdir provisioner → StorageClass **`nfs-client`**).
+
+---
+
 ## 6. Roles (quick index)
 
 | Role | Typical concern |
 |------|------------------|
 | **common** | Apt hygiene, Docker.io vs docker-ce policy, socket wait, `devops` groups, timezone. |
 | **k8s** | Kubernetes apt, packages, containerd, kubeadm init/join, sysctl, optional labels. |
-| **cicd** | GitLab CE + SonarQube Docker. |
-| **observability** | Prometheus, Grafana, Vault container, Trivy. |
+| **cicd** | GitLab CE (+ SonarQube when `run_sonarqube`). |
+| **observability** | Grafana, Prometheus, Loki, Tempo, node-exporter via Docker Compose on the observability VM. |
+| **k8s_monitoring** | Alloy collectors (`grafana/k8s-monitoring`) + Prometheus Operator CRDs → observability VM. |
+| **cloudflared** | Cloudflare tunnel on the Proxmox host; routes from `cloudflared_ingress`. |
+| **nfs_server** | NFS export on the Proxmox host for Kubernetes PVs. |
 | **patroni_ha** | etcd + Patroni + HAProxy automatic failover on **`databases`**. Legacy **`postgres_replication`** (manual `pg_basebackup`) kept for reference. |
 | **loadbalancer** | Front HAProxy on **`db-lb`** to db1–db3 **:5000** (single stable IP for clients). |
 | **localstack** | LocalStack in Docker. |
@@ -299,17 +337,18 @@ Toggle pieces with **`backup_*_enabled`** in `group_vars/backups.yml`.
 ## 7. Suggested playbook order (fresh lab)
 
 1. **`01`** — Base OS + Docker on all hosts that need it.  
-2. **`02`** — Kubernetes cluster.  
+2. **`02`** — Kubernetes cluster. **`23`** — NFS on the Proxmox host (before **`08`**).  
 3. **`03`–`06`** — CI/CD, observability, databases, LocalStack (order can shift slightly; **databases** need etcd/Patroni connectivity between db1–db3).  
 4. **`18`** — Load balancer LXC (**after `05`** and **`terraform apply`** creating module **`lb`**).  
 5. **`07`**, **`08`** — Ingress, then storage (**set NFS vars first**).  
 6. **`16`** — GitLab registry (**after GitLab container exists**).  
 7. **`17`** — Keycloak (**after ingress + storage** if using Ingress/PVCs).  
 8. **`09`** — Vault ↔ K8s (**Vault must be reachable**).  
-9. **`14`**, **`15`** — DNS, logging.  
-10. **`10`** — Backups.  
-11. **`11`** — Hardening (**after** you are sure SSH access is safe).  
-12. **`13`** — Argo CD / sample apps.  
+9. **`14`** — DNS. **`04`** — observability VM + in-cluster Alloy (needs **`02`**); **`15`** (old loki-stack) is superseded.  
+10. **`20`** — Cloudflare tunnel routes (Grafana, Argo CD, apps).  
+11. **`10`** — Backups.  
+12. **`11`** — Hardening (**after** you are sure SSH access is safe).  
+13. **`13`** — Argo CD / sample apps.  
 14. **`12`** — OpenStack CLI (optional).
 
 You can run the full loop (use **version sort** so `09` runs before `10`; plain glob order is not guaranteed):
@@ -336,6 +375,10 @@ For a subset, follow the numbered intent in §7 above.
 | GitLab **port 22** in use | **`gitlab_ssh_port: 2222`** + **`gitlab_shell_ssh_port`** in Omnibus env (**cicd** role). |
 | **`docker exec gitlab` — not running** | **`16-registry-config`**: **`docker start`**, wait, reconfigure; free disk on host. |
 | **`gitlab-ctl reconfigure` — Cinc already running** | Normal **queue**; wait; Ansible uses **async/poll** for long runs. |
+| Proxmox host `apt update` → **401** from `enterprise.proxmox.com` | Rename **`pbs-enterprise.sources`** / **`pve-enterprise.sources`** in `/etc/apt/sources.list.d/` to `*.disabled` (no subscription). |
+| `cloudflared` play: **`object of type 'dict' has no attribute 'stat'`** | Fixed: credentials presence is tracked in **`cloudflared_cred_present`**; update the role. |
+| New worker **kubelet newer than API server** | Set **`k8s_package_version`** to the control-plane version before joining. |
+| No logs/metrics/traces in Grafana | [OBSERVABILITY.md §6](OBSERVABILITY.md#6-troubleshooting). |
 | PostgreSQL **Patroni / etcd** issues | **UFW** for **2379/2380/8008/5432/5000** from **`postgres_replication_cidr`**; **`journalctl -u patroni`**, **`journalctl -u etcd`**; **`patronictl -c /etc/patroni/patroni.yml list`**. |
 | **`lineinfile` `mode: preserve`** error | Older Ansible: **omit `mode`** on `lineinfile` (fixed in **security_hardening** and legacy **postgres_replication**). |
 
