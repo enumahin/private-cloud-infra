@@ -1,0 +1,8 @@
+---
+# NFS server on bare-metal Proxmox for Kubernetes persistent volumes (08-storage.yml).
+# Prereq: SSH to [proxmox] as root. Run before playbooks/08-storage.yml.
+- hosts: proxmox
+  become: true
+  roles:
+    - common
+    - nfs_server

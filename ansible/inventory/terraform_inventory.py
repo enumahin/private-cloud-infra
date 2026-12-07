@@ -74,6 +74,7 @@ def build_inventory(terraform_dir: Path) -> dict:
         "dns": {"children": ["ci_cd"]},
         "backups": {"children": ["databases", "ci_cd"]},
         "proxmox": {"hosts": []},
+        "nfs_server": {"children": ["proxmox"]},
     }
 
     # Bare-metal PVE for Cloudflare Tunnel (not a Terraform guest).

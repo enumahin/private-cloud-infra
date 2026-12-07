@@ -1,0 +1,7 @@
+---
+- name: Reload nfs exports
+  ansible.builtin.command:
+    argv:
+      - exportfs
+      - -ra
+  listen: Reload nfs exports

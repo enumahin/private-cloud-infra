@@ -1,0 +1,8 @@
+---
+# Proxmox NFS server (playbooks/23-nfs-server.yml).
+nfs_server_enabled: true
+nfs_server_export_path: "/srv/nfs/k8s"
+nfs_server_export_owner: nobody
+nfs_server_export_group: nogroup
+nfs_server_export_clients: "192.168.1.0/24"
+nfs_server_export_options: "rw,sync,no_subtree_check,no_root_squash"

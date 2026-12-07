@@ -1,0 +1,39 @@
+---
+- name: Skip NFS server when disabled
+  ansible.builtin.meta: end_host
+  when: not (nfs_server_enabled | default(true) | bool)
+
+- name: Install nfs-kernel-server
+  ansible.builtin.apt:
+    name: "{{ nfs_server_packages }}"
+    state: present
+    update_cache: true
+
+- name: Create NFS export directory
+  ansible.builtin.file:
+    path: "{{ nfs_server_export_path }}"
+    state: directory
+    owner: "{{ nfs_server_export_owner }}"
+    group: "{{ nfs_server_export_group }}"
+
+- name: Add NFS export to /etc/exports
+  ansible.builtin.lineinfile:
+    path: /etc/exports
+    line: "{{ nfs_server_export_path }} {{ nfs_server_export_clients }}({{ nfs_server_export_options }})"
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Reload nfs exports
+
+- name: Enable and start nfs-kernel-server
+  ansible.builtin.systemd:
+    name: "{{ nfs_server_service_name }}"
+    enabled: true
+    state: started
+
+- name: Show NFS export summary
+  ansible.builtin.debug:
+    msg: >-
+      NFS ready: {{ ansible_host | default(inventory_hostname) }}:{{ nfs_server_export_path }}
+      exported to {{ nfs_server_export_clients }}. Set storage_nfs_server to this IP, then run playbooks/08-storage.yml.
