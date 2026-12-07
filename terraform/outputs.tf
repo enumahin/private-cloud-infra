@@ -48,7 +48,7 @@ output "observability_az" {
 }
 
 output "localstack_az" {
-  value = "az1"
+  value = var.create_localstack_vm ? "az1" : ""
 }
 
 output "postgres_primary_ip" {
@@ -59,4 +59,12 @@ output "postgres_primary_ip" {
 output "lb_ip" {
   description = "Load-balancer LXC (HAProxy; starts with db1–db3:5000); use host:5000 for JDBC URLs"
   value       = module.lb.lb_ip
+}
+
+output "dhis2_ip" {
+  value = var.create_dhis2_vm ? split("/", var.dhis2_ip)[0] : ""
+}
+
+output "ci_db_ip" {
+  value = var.create_ci_db ? split("/", var.ci_db_ip)[0] : ""
 }

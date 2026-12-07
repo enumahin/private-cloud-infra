@@ -6,7 +6,7 @@ This Terraform stack is organized as a composable module set for a Proxmox-based
 - `module "subnet"`: Normalizes host IP outputs for inventory and service wiring.
 - `module "database"`: Creates database LXCs (`db1`, `db2`, `db3`) across AZs.
 - `module "lb"`: Small LXC **`db-lb`** (hostname) with a static IP for the Ansible **`loadbalancer`** role; starts as front HAProxy to db1–db3 **:5000**, expandable for more services in Ansible.
-- `module "instance"`: Creates VM workloads (`k8s-master`, workers, `ci-cd`, `localstack`; optional `observability`).
+- `module "instance"`: Creates VM workloads (`k8s-master`, workers, `ci-cd`; optional `localstack` (`create_localstack_vm`) and `observability`).
 
 ## Layout
 
@@ -61,7 +61,7 @@ The root module (`terraform/main.tf`) wires the modules in this order:
 
 ### `database`
 
-- **Inputs**: `target_node`, `ubuntu_template`, `db_cores`, `db_ram`, `db_disk`, `lxc_password`, `lxc_create_timeout`, `db1_ip`, `db2_ip`, `db3_ip`, `az_nets`
+- **Inputs**: `target_node`, `ubuntu_template`, `db_cores`, `db_ram`, `db_disks` (per node), `pgbackrest_host_path`, `pgbackrest_mount_path`, `lxc_password`, `lxc_create_timeout`, `db1_ip`, `db2_ip`, `db3_ip`, `az_nets`
 - **Resources**: `proxmox_lxc.db1`, `proxmox_lxc.db2`, `proxmox_lxc.db3`
 - **Outputs**: `db1_lxc_id`, `db2_lxc_id`, `db3_lxc_id`
 
@@ -80,7 +80,7 @@ The root module (`terraform/main.tf`) wires the modules in this order:
   - `proxmox_vm_qemu.k8s_worker1` (count: `k8s_worker_count >= 1`; default count = 1)
   - `proxmox_vm_qemu.k8s_worker2` (count: `k8s_worker_count >= 2`)
   - `proxmox_vm_qemu.ci_cd`
-  - `proxmox_vm_qemu.localstack`
+  - `proxmox_vm_qemu.localstack[0]` (only when `create_localstack_vm = true`)
   - `proxmox_vm_qemu.observability` (count: `create_observability_vm`; default false)
 
 ## State Safety During Refactor

@@ -102,14 +102,19 @@ variable "k8s_master_ip" { default = "192.168.1.80/24" }
 variable "k8s_worker1_ip" { default = "192.168.1.81/24" }
 variable "k8s_worker_count" {
   type        = number
-  default     = 1
-  description = "Number of k8s-worker QEMU VMs to create (0–2). Default 1 (worker1 only)."
+  default     = 2
+  description = "Number of k8s-worker QEMU VMs (0–2). worker1 = VMID 106 (legacy template); worker2 = cloud-init template."
   validation {
     condition     = var.k8s_worker_count >= 0 && var.k8s_worker_count <= 2
     error_message = "k8s_worker_count must be between 0 and 2 (one resource per worker slot)."
   }
 }
 variable "localstack_ip" { default = "192.168.1.82/24" }
+variable "create_localstack_vm" {
+  type        = bool
+  default     = false
+  description = "LocalStack VM (was VMID 108) has been removed from Proxmox; set true to recreate it."
+}
 variable "ci_cd_ip" { default = "192.168.1.83/24" }
 variable "k8s_worker2_ip" {
   default     = "192.168.1.90/24"
@@ -117,8 +122,8 @@ variable "k8s_worker2_ip" {
 }
 variable "create_observability_vm" {
   type        = bool
-  default     = false
-  description = "When false (default), skip the observability QEMU VM; use in-cluster GitOps observability instead."
+  default     = true
+  description = "Observability VM (Grafana + Loki + Prometheus) cloned from the cloud-init template."
 }
 variable "obs_ip" {
   default     = "192.168.1.91/24"
@@ -153,27 +158,46 @@ variable "lb_disk" {
 # ------------------------------------------------------------------------------
 # RAM & CPU (QEMU VMs: 3 GB / 3072 MB each)
 # ------------------------------------------------------------------------------
-variable "k8s_master_ram" { default = 3072 } # MB (3 GB)
-variable "k8s_worker_ram" { default = 3072 } # MB (3 GB)
-variable "ci_cd_ram" { default = 3072 }      # MB (3 GB)
-variable "obs_ram" { default = 3072 }        # MB (3 GB)
+variable "k8s_master_ram" { default = 4096 } # MB (4 GiB) — live VM 105
+variable "k8s_worker_ram" { default = 9216 } # MB (9 GiB) — live VM 106 (k8s-worker1)
+variable "ci_cd_ram" { default = 12288 }     # MB (12 GiB) — live VM 107
+variable "obs_ram" { default = 6144 }        # MB (6 GiB)
 variable "localstack_ram" { default = 3072 } # MB (3 GB)
-variable "db_ram" { default = 1024 }         # LXC (not a QEMU VM)
+variable "db_ram" { default = 2048 }         # LXC (not a QEMU VM) — live CTs 101–103
 
 variable "k8s_master_cores" { default = 2 }
 variable "k8s_worker_cores" { default = 2 }
-variable "ci_cd_cores" { default = 2 }
+variable "ci_cd_cores" { default = 4 }
 variable "obs_cores" { default = 2 }
 variable "localstack_cores" { default = 2 }
-variable "db_cores" { default = 2 }
+variable "db_cores" { default = 1 }
 
 # Disk sizes (QEMU VMs: minimum 68G)
 variable "k8s_master_disk" { default = "68G" }
 variable "k8s_worker_disk" { default = "68G" }
-variable "ci_cd_disk" { default = "120G" }
-variable "obs_disk" { default = "100G" }
+variable "ci_cd_disk" { default = "240G" }
+variable "obs_disk" { default = "40G" } # size Loki retention to this
 variable "localstack_disk" { default = "68G" }
-variable "db_disk" { default = "20G" } # LXC rootfs (not a QEMU VM)
+# Per-node LXC rootfs (live sizes differ: db2 was grown less than db1/db3). Never shrink — LXC rootfs cannot be reduced.
+variable "db_disks" {
+  type = map(string)
+  default = {
+    db1 = "60G"
+    db2 = "40G"
+    db3 = "60G"
+  }
+  description = "rootfs size per DB LXC (keys db1, db2, db3)"
+}
+
+# Host path bind-mounted into each DB LXC as mp0 (pgBackRest repo shared across the Patroni nodes).
+variable "db_pgbackrest_host_path" {
+  default     = "/srv/pgbackrest"
+  description = "Proxmox host directory bind-mounted into db1–db3"
+}
+variable "db_pgbackrest_mount_path" {
+  default     = "/var/lib/pgbackrest"
+  description = "Mount point of the pgBackRest bind mount inside db1–db3"
+}
 
 # Use multi-AZ bridges (set false to keep single bridge)
 variable "use_multi_az" { default = true }
@@ -187,3 +211,45 @@ variable "lxc_create_timeout" {
   default     = "5m"
   description = "Timeout for LXC create; LXCs usually complete in ~1 min"
 }
+
+
+# ------------------------------------------------------------------------------
+# Cloud-init template + new guests (k8s-worker2, observability, dhis2, ci-db).
+# Template VMID 9001 "ubuntu-2404-32g": stock Ubuntu 24.04 cloud image, 32G disk, virtio-scsi.
+# Existing VMs (105–107) stay on var.vm_template ("Template", 64G) — never change their clone source.
+# ------------------------------------------------------------------------------
+variable "cloudinit_template" {
+  default     = "ubuntu-2404-32g"
+  description = "Template for new cloud-init VMs (disk can only grow from 32G)."
+}
+variable "cloudinit_user" { default = "devops" }
+variable "cloudinit_ssh_keys" {
+  type        = string
+  default     = ""
+  description = "authorized_keys for cloudinit_user (and root on ci-db). Set in terraform.tfvars (heredoc)."
+}
+variable "cloudinit_nameserver" { default = "192.168.1.254 8.8.8.8" }
+variable "cloudinit_searchdomain" { default = "alienworkspace.dev" }
+
+variable "k8s_worker2_ram" { default = 12288 } # MB (12 GiB)
+variable "k8s_worker2_cores" { default = 2 }
+variable "k8s_worker2_disk" { default = "32G" }
+
+variable "create_dhis2_vm" {
+  type    = bool
+  default = true
+}
+variable "dhis2_ip" { default = "192.168.1.92/24" }
+variable "dhis2_ram" { default = 6144 } # MB (6 GiB) — DHIS2 + its Postgres
+variable "dhis2_cores" { default = 2 }
+variable "dhis2_disk" { default = "32G" }
+
+variable "create_ci_db" {
+  type    = bool
+  default = true
+}
+variable "ci_db_ip" { default = "192.168.1.89/24" }
+variable "ci_db_ram" { default = 1024 }
+variable "ci_db_swap" { default = 512 }
+variable "ci_db_cores" { default = 2 }
+variable "ci_db_disk" { default = "8G" }

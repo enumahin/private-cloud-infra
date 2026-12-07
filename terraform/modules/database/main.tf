@@ -1,4 +1,7 @@
 # --- Database LXCs: db1=AZ1, db2=AZ2, db3=AZ3 ---
+# Live CTs also carry mp0: <pgbackrest_host_path> -> <pgbackrest_mount_path> (bind mount).
+# Recreate it by hand after a rebuild:
+#   pct set <vmid> -mp0 /srv/pgbackrest,mp=/var/lib/pgbackrest
 resource "proxmox_lxc" "db1" {
   target_node  = var.target_node
   hostname     = "db1"
@@ -9,8 +12,8 @@ resource "proxmox_lxc" "db1" {
   password     = var.lxc_password
   unprivileged = false
   # Ubuntu 24.04: without nesting, eth0 stays DOWN and never gets the static IP.
-  start        = true
-  onboot       = true
+  start  = true
+  onboot = true
 
   features {
     nesting = true
@@ -18,7 +21,7 @@ resource "proxmox_lxc" "db1" {
 
   rootfs {
     storage = "local-lvm"
-    size    = var.db_disk
+    size    = var.db_disks["db1"]
   }
 
   network {
@@ -30,6 +33,14 @@ resource "proxmox_lxc" "db1" {
 
   timeouts {
     create = var.lxc_create_timeout
+  }
+
+  # mp0 is a host bind mount (pgBackRest repo) added outside Terraform; the
+  # provider cannot manage bind mounts cleanly, so never let it touch them.
+  # ostemplate/password/start are create-only; features (nesting=1) is already set on the
+  # live CTs but absent from state — an update would push config to running containers.
+  lifecycle {
+    ignore_changes = [mountpoint, ostemplate, password, start, features]
   }
 }
 
@@ -51,7 +62,7 @@ resource "proxmox_lxc" "db2" {
 
   rootfs {
     storage = "local-lvm"
-    size    = var.db_disk
+    size    = var.db_disks["db2"]
   }
 
   network {
@@ -65,6 +76,14 @@ resource "proxmox_lxc" "db2" {
 
   timeouts {
     create = var.lxc_create_timeout
+  }
+
+  # mp0 is a host bind mount (pgBackRest repo) added outside Terraform; the
+  # provider cannot manage bind mounts cleanly, so never let it touch them.
+  # ostemplate/password/start are create-only; features (nesting=1) is already set on the
+  # live CTs but absent from state — an update would push config to running containers.
+  lifecycle {
+    ignore_changes = [mountpoint, ostemplate, password, start, features]
   }
 }
 
@@ -86,7 +105,7 @@ resource "proxmox_lxc" "db3" {
 
   rootfs {
     storage = "local-lvm"
-    size    = var.db_disk
+    size    = var.db_disks["db3"]
   }
 
   network {
@@ -100,6 +119,14 @@ resource "proxmox_lxc" "db3" {
 
   timeouts {
     create = var.lxc_create_timeout
+  }
+
+  # mp0 is a host bind mount (pgBackRest repo) added outside Terraform; the
+  # provider cannot manage bind mounts cleanly, so never let it touch them.
+  # ostemplate/password/start are create-only; features (nesting=1) is already set on the
+  # live CTs but absent from state — an update would push config to running containers.
+  lifecycle {
+    ignore_changes = [mountpoint, ostemplate, password, start, features]
   }
 }
 

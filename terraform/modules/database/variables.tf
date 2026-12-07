@@ -18,9 +18,19 @@ variable "db_ram" {
   description = "LXC RAM in MB."
 }
 
-variable "db_disk" {
+variable "db_disks" {
+  type        = map(string)
+  description = "LXC rootfs size per node (keys db1, db2, db3). LXC rootfs can only grow."
+}
+
+variable "pgbackrest_host_path" {
   type        = string
-  description = "LXC rootfs disk size."
+  description = "Proxmox host directory bind-mounted as mp0 (pgBackRest repo)."
+}
+
+variable "pgbackrest_mount_path" {
+  type        = string
+  description = "Mount point of the pgBackRest bind mount inside the container."
 }
 
 variable "lxc_password" {

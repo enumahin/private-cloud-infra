@@ -23,10 +23,10 @@ bridge         = "vmbr0"
 gateway        = "192.168.1.254"
 
 # Defaults in variables.tf (override only if needed):
-# k8s_master_ip  = "192.168.1.80/24"   # 3 GB RAM, 68G disk
-# k8s_worker1_ip = "192.168.1.81/24"   # 3 GB RAM, 68G disk; k8s_worker_count = 1
-# localstack_ip  = "192.168.1.82/24"   # 3 GB RAM, 68G disk
-# ci_cd_ip       = "192.168.1.83/24"   # 3 GB RAM, 120G disk
+# k8s_master_ip  = "192.168.1.80/24"   # 6 GiB RAM, 68G disk
+# k8s_worker1_ip = "192.168.1.81/24"   # ~7 GiB RAM, 68G disk; k8s_worker_count = 1
+# localstack_ip  = "192.168.1.82/24"   # only if create_localstack_vm = true
+# ci_cd_ip       = "192.168.1.83/24"   # 12 GiB RAM, 240G disk
 # lb_ip          = "192.168.1.84/24"
 # db1_ip         = "192.168.1.85/24"
 # db2_ip         = "192.168.1.86/24"
@@ -46,3 +46,9 @@ gateway        = "192.168.1.254"
 # If apply hangs, create will fail after these timeouts (default 10m VM, 5m LXC):
 # vm_create_timeout = "3m"
 # lxc_create_timeout = "2m"
+
+# New cloud-init guests (k8s-worker2, observability, dhis2) + ci-db LXC: authorized_keys for `devops`
+# (root on ci-db). Required before creating them. Template: ubuntu-2404-32g (VMID 9001).
+# cloudinit_ssh_keys = <<-EOT
+#   ssh-ed25519 AAAA... you@workstation
+# EOT

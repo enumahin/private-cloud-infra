@@ -9,8 +9,8 @@ resource "proxmox_lxc" "lb" {
   password     = var.lxc_password
   unprivileged = false
   # Ubuntu 24.04: without nesting, eth0 stays DOWN and never gets the static IP.
-  start        = true
-  onboot       = true
+  start  = true
+  onboot = true
 
   features {
     nesting = true
@@ -30,5 +30,10 @@ resource "proxmox_lxc" "lb" {
 
   timeouts {
     create = var.lxc_create_timeout
+  }
+
+  # Create-only / already-live settings (nesting=1 set on CT 104); avoid pushing config to the running CT.
+  lifecycle {
+    ignore_changes = [ostemplate, password, start, features]
   }
 }

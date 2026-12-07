@@ -53,3 +53,8 @@ variable "db3_ip" {
   description = "db3 IP including CIDR."
 }
 
+
+variable "create_localstack_vm" {
+  type        = bool
+  description = "When false, localstack_ip output is empty."
+}

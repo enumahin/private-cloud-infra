@@ -54,6 +54,8 @@ module "subnet" {
   obs_ip        = var.obs_ip
   localstack_ip = var.localstack_ip
 
+  create_localstack_vm = var.create_localstack_vm
+
   create_observability_vm = var.create_observability_vm
 
   db1_ip = var.db1_ip
@@ -64,13 +66,16 @@ module "subnet" {
 module "database" {
   source = "./modules/database"
 
-  target_node        = var.target_node
-  ubuntu_template    = var.ubuntu_template
-  db_cores           = var.db_cores
-  db_ram             = var.db_ram
-  db_disk            = var.db_disk
-  lxc_password       = var.lxc_password
-  lxc_create_timeout = var.lxc_create_timeout
+  target_node     = var.target_node
+  ubuntu_template = var.ubuntu_template
+  db_cores        = var.db_cores
+  db_ram          = var.db_ram
+  db_disks        = var.db_disks
+
+  pgbackrest_host_path  = var.db_pgbackrest_host_path
+  pgbackrest_mount_path = var.db_pgbackrest_mount_path
+  lxc_password          = var.lxc_password
+  lxc_create_timeout    = var.lxc_create_timeout
 
   db1_ip = var.db1_ip
   db2_ip = var.db2_ip
@@ -120,17 +125,59 @@ module "instance" {
   ci_cd_cores = var.ci_cd_cores
   ci_cd_disk  = var.ci_cd_disk
 
-  localstack_ram   = var.localstack_ram
-  localstack_cores = var.localstack_cores
-  localstack_disk  = var.localstack_disk
+  create_localstack_vm = var.create_localstack_vm
+  localstack_ram       = var.localstack_ram
+  localstack_cores     = var.localstack_cores
+  localstack_disk      = var.localstack_disk
 
   obs_ram   = var.obs_ram
   obs_cores = var.obs_cores
   obs_disk  = var.obs_disk
+  obs_ip    = var.obs_ip
+
+  cloudinit_template     = var.cloudinit_template
+  cloudinit_user         = var.cloudinit_user
+  cloudinit_ssh_keys     = var.cloudinit_ssh_keys
+  cloudinit_nameserver   = var.cloudinit_nameserver
+  cloudinit_searchdomain = var.cloudinit_searchdomain
+
+  k8s_worker2_ip    = var.k8s_worker2_ip
+  k8s_worker2_ram   = var.k8s_worker2_ram
+  k8s_worker2_cores = var.k8s_worker2_cores
+  k8s_worker2_disk  = var.k8s_worker2_disk
+
+  create_dhis2_vm = var.create_dhis2_vm
+  dhis2_ip        = var.dhis2_ip
+  dhis2_ram       = var.dhis2_ram
+  dhis2_cores     = var.dhis2_cores
+  dhis2_disk      = var.dhis2_disk
 
   # Matches the previous root-module behavior where VMs ultimately waited for DB LXCs.
   depends_on = [module.database]
 }
+
+# CI database LXC (unprivileged, no mounts) for the GitLab/CI tier.
+module "ci_db" {
+  source = "./modules/ci_db"
+  count  = var.create_ci_db ? 1 : 0
+
+  target_node        = var.target_node
+  ubuntu_template    = var.ubuntu_template
+  lxc_password       = var.lxc_password
+  lxc_create_timeout = var.lxc_create_timeout
+  az_nets            = module.vpc.az_nets
+  ssh_public_keys    = var.cloudinit_ssh_keys
+
+  ip    = var.ci_db_ip
+  ram   = var.ci_db_ram
+  swap  = var.ci_db_swap
+  cores = var.ci_db_cores
+  disk  = var.ci_db_disk
+}
+
+# NOT managed here: nexus-server LXC (VMID 109, 192.168.1.88, 1 core / 2 GiB / 60G, unprivileged).
+# Telmate 3.0.2-rc04 does not read back rootfs storage / network on LXC import, so an import
+# plans a destroy+recreate of the CT. Leave it unmanaged until the provider is upgraded.
 
 # Preserve state addresses after modular refactor.
 moved {
@@ -193,4 +240,10 @@ moved {
 moved {
   from = module.db_lb.proxmox_lxc.db_lb
   to   = module.lb.proxmox_lxc.lb
+}
+
+# localstack became optional (count) when VMID 108 was removed from Proxmox.
+moved {
+  from = module.instance.proxmox_vm_qemu.localstack
+  to   = module.instance.proxmox_vm_qemu.localstack[0]
 }

@@ -19,7 +19,7 @@ output "observability_ip" {
 }
 
 output "localstack_ip" {
-  value = local.localstack_ip_raw
+  value = var.create_localstack_vm ? local.localstack_ip_raw : ""
 }
 
 output "db_lxc_ips" {

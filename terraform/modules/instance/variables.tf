@@ -70,6 +70,11 @@ variable "ci_cd_disk" {
   description = "ci-cd disk size."
 }
 
+variable "create_localstack_vm" {
+  type        = bool
+  description = "When true, create the localstack QEMU VM."
+}
+
 variable "localstack_ram" {
   type        = number
   description = "localstack RAM in MB."
@@ -97,3 +102,60 @@ variable "obs_disk" {
   description = "observability disk size."
 }
 
+
+# ------------------------------------------------------------------------------
+# Cloud-init VMs (k8s-worker2, observability, dhis2) cloned from the 32G template.
+# ------------------------------------------------------------------------------
+variable "cloudinit_template" {
+  type        = string
+  description = "Cloud-init template for new VMs (stock Ubuntu 24.04 cloud image, 32G)."
+}
+variable "cloudinit_user" {
+  type = string
+}
+variable "cloudinit_ssh_keys" {
+  type        = string
+  description = "authorized_keys content for cloudinit_user."
+}
+variable "cloudinit_nameserver" {
+  type = string
+}
+variable "cloudinit_searchdomain" {
+  type = string
+}
+
+variable "k8s_worker2_ip" {
+  type        = string
+  description = "k8s-worker2 IP with CIDR."
+}
+variable "k8s_worker2_ram" {
+  type = number
+}
+variable "k8s_worker2_cores" {
+  type = number
+}
+variable "k8s_worker2_disk" {
+  type = string
+}
+
+variable "obs_ip" {
+  type        = string
+  description = "observability IP with CIDR."
+}
+
+variable "create_dhis2_vm" {
+  type = bool
+}
+variable "dhis2_ip" {
+  type        = string
+  description = "dhis2 IP with CIDR."
+}
+variable "dhis2_ram" {
+  type = number
+}
+variable "dhis2_cores" {
+  type = number
+}
+variable "dhis2_disk" {
+  type = string
+}
